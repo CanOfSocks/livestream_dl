@@ -27,6 +27,8 @@ _TERMINAL_STATUSES = {"was_live", "not_live"}
 # Even if an upcoming stream is outside the lookahead window, re-check it at least this often in
 # case the scheduled time is moved earlier.
 _UPCOMING_RECHECK_SECONDS = 3600.0
+# How often an ended stream that was already downloaded is checked again while YouTube processes it
+_DOWNLOADED_RECHECK_SECONDS = 600.0
 
 
 def withinFuture(releaseTime=None, lookahead=24) -> bool:
@@ -62,6 +64,13 @@ class VideoStatusCache:
             if entry is None:
                 return False
             return entry["recheck_after"] > now
+
+    def postpone(self, video_id: str, seconds: float, now: Optional[float] = None) -> None:
+        """Don't extract a recorded video again for `seconds`."""
+        now = time.time() if now is None else now
+        with self._lock:
+            if video_id in self._entries:
+                self._entries[video_id]["recheck_after"] = max(now + seconds, self._entries[video_id]["recheck_after"])
 
     def record(self, video_id: str, live_status: Optional[str], release_timestamp: Optional[float],
                lookahead_hours: Optional[float], now: Optional[float] = None) -> None:
@@ -108,15 +117,19 @@ def _playlist_url(channel_id: str, tab: Optional[str], options: dict) -> str:
 
 
 def get_upcoming_or_live_videos(channel_id, tab=None, options: Optional[dict] = None, logger: logging.Logger = None,
-                                skip_ids: Optional[Iterable[str]] = None, cache: Optional[VideoStatusCache] = None) -> list[str]:
+                                skip_ids: Optional[Iterable[str]] = None, cache: Optional[VideoStatusCache] = None,
+                                downloaded_ids: Optional[Iterable[str]] = None) -> list[str]:
     """
     Return IDs of videos on the channel that are live, post_live or upcoming within the lookahead.
     `skip_ids` are IDs already being downloaded; they are not extracted again.
+    `downloaded_ids` are IDs of streams downloaded until they ended: they stay post_live until
+    YouTube has processed them, so they are only returned if they are live again.
     """
     options = options or {}
     logger = logger or logging.getLogger()
     cache = cache if cache is not None else status_cache
     skip = set(skip_ids or ())
+    downloaded = set(downloaded_ids or ())
     lookahead = _lookahead_hours(options)
 
     ydl_opts = {
@@ -149,6 +162,10 @@ def get_upcoming_or_live_videos(channel_id, tab=None, options: Optional[dict] = 
                 if video.get('id') in skip:
                     continue
                 video = _with_live_status(video_ydl, video, cache, lookahead, logger)
+                if video is not None and video.get('id') in downloaded and video.get('live_status') == 'post_live':
+                    logger.debug(f"({video.get('id')}) Already downloaded, skipping while it is processed")
+                    cache.postpone(video.get('id'), _DOWNLOADED_RECHECK_SECONDS)
+                    continue
                 if video is not None and _should_download(video, lookahead):
                     logger.debug(f"({video.get('id')}) live_status = {video.get('live_status')}")
                     logger.debug(json.dumps(video, default=str))

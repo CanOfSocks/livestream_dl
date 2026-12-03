@@ -164,10 +164,12 @@ def _load_ytdlp_options(options: dict, logger) -> None:
         options.setdefault('ytdlp_options', {}).update(cli_options)
 
 
-def main(id, resolution='bv+ba/best', options: dict = None, info_dict=None, thread_kill: threading.Event = kill_all):
+def main(id, resolution='bv+ba/best', options: dict = None, info_dict=None, thread_kill: threading.Event = kill_all,
+         outcomes: dict = None):
     """
     Download one video. `id` is a video URL or ID. If `info_dict` is given (or --json-file is set)
     the yt-dlp extraction is skipped. Setting `thread_kill` stops the download.
+    How the download ended is stored in `outcomes[id]` if given (see LiveStreamDownloader.outcome).
     """
     options = options if options is not None else {}
     # Log with the bare video ID even if a URL was given
@@ -189,7 +191,12 @@ def main(id, resolution='bv+ba/best', options: dict = None, info_dict=None, thre
             clean_info_dict=options.get('clean_info_json', False),
             live_from_start_fallback=options.get('live_from_start_fallback', True))
     downloader = download_Live.LiveStreamDownloader(kill_all=kill_all, logger=logger)
-    downloader.download_segments(info_dict=info_dict, resolution=resolution, options=options, thread_event=thread_kill)
+    try:
+        downloader.download_segments(info_dict=info_dict, resolution=resolution, options=options, thread_event=thread_kill)
+    finally:
+        # Also if merging failed: downloading everything again wouldn't change that
+        if outcomes is not None:
+            outcomes[id] = downloader.outcome()
 
 
 # ==============================================================================================
@@ -222,6 +229,8 @@ def monitor_channel(options: dict = None):
 
     logger.debug(f"Starting runner for channel: '{channel_id}' on tab: '{tab}'")
     threads: dict[str, threading.Thread] = {}
+    # How finished downloads ended, so streams that were downloaded completely aren't downloaded again
+    outcomes: dict[str, str] = {}
     last_check = time()
     while True:
         # Forget downloads that have finished
@@ -230,7 +239,7 @@ def monitor_channel(options: dict = None):
                 threads.pop(video_id)
         logger.debug(f"Searching for streams for channel {channel_id}")
         try:
-            _start_downloads_for_new_streams(channel_monitor, channel_id, tab, options, logger, threads)
+            _start_downloads_for_new_streams(channel_monitor, channel_id, tab, options, logger, threads, outcomes)
         except Exception:
             logger.exception("An error occurred fetching upcoming streams")
         time_to_next = max(wait - (time() - last_check), 1)
@@ -256,10 +265,15 @@ def _resolve_channel_id(channel: str, wait: float, logger, channel_monitor) -> s
 
 
 def _start_downloads_for_new_streams(channel_monitor, channel_id: str, tab: str, options: dict, logger,
-                                     threads: dict[str, threading.Thread]) -> None:
-    # Videos already being downloaded are skipped so they aren't extracted again
-    videos_to_get = channel_monitor.get_upcoming_or_live_videos(channel_id=channel_id, tab=tab, options=options,
-                                                                logger=logger, skip_ids=threads.keys())
+                                     threads: dict[str, threading.Thread], outcomes: dict[str, str]) -> None:
+    finished = dict(outcomes)
+    # Skipped without extracting them again: videos being downloaded, and those of which everything asked
+    # for (--end-time, --capture-duration) was downloaded, even if the stream goes on
+    skip_ids = set(threads) | {video_id for video_id, outcome in finished.items() if outcome == 'window'}
+    # An 'incomplete' download is started again, e.g. if the stream URL expired before the stream ended
+    downloaded_ids = {video_id for video_id, outcome in finished.items() if outcome == 'ended'}
+    videos_to_get = channel_monitor.get_upcoming_or_live_videos(channel_id=channel_id, tab=tab, options=options, logger=logger,
+                                                                skip_ids=skip_ids, downloaded_ids=downloaded_ids)
     for video_id in videos_to_get:
         if threads.get(video_id, None) is not None:
             continue
@@ -271,7 +285,8 @@ def _start_downloads_for_new_streams(channel_monitor, channel_id: str, tab: str,
             kwargs={
                 'resolution': video_options.get("resolution"),
                 'options': video_options,
-                'thread_kill': kill_all
+                'thread_kill': kill_all,
+                'outcomes': outcomes
             },
             daemon=True
         )

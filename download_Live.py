@@ -163,6 +163,9 @@ ENDED_STATUS_MAX_AGE: float = 300.0
 # degraded extraction: it is only believed when the next refresh, this many seconds later at the
 # soonest, reports it again
 PRIVATE_CONFIRM_DELAY: float = 60.0
+# While a private video is still being recorded with the known URLs, check this often whether it is
+# accessible again (its URLs can only be refreshed then)
+PRIVATE_RECHECK_INTERVAL: float = 900.0
 # A refreshed URL is checked with one header probe before replacing the current URL, unless the
 # current URL expires within this many seconds or is already failing (see _refreshed_url_usable)
 REFRESH_VALIDATE_EXPIRY_MARGIN: float = 300.0
@@ -170,6 +173,14 @@ REFRESH_VALIDATE_EXPIRY_MARGIN: float = 300.0
 OPTIMISTIC_MIN_WAIT: float = 2.0
 # Refresh the URL once 403 errors have persisted this long since the last refresh
 REFRESH_403_AFTER_SECONDS: float = 30.0
+# A stream URL that was left because it was refused is not used again for this long, unless every other
+# URL is about to expire (see _use_retained_url)
+REFUSED_URL_RETRY_SECONDS: float = 300.0
+# Once the stream continues under a new manifest, the previous one is finished after this many header
+# probes in a row (WAIT_INTERVAL_SECONDS apart) were answered with nothing left to download
+SUPERSEDED_IDLE_PROBES: int = 2
+# Probes that get no answer (network errors, 5xx) don't count, but it is finished after this many in total
+SUPERSEDED_MAX_WAITS: int = 90
 # Wait before handing a stream that turned private over to stream recovery (improves success)
 RECOVERY_HANDOFF_DELAY: float = 300.0
 # Wait for in-flight requests before handing a private stream over to recovery
@@ -863,9 +874,14 @@ class DirectTSStore(SegmentStore):
         return self.state.get('file_size', 0) == 0 and self.last_written < 0
 
     def set_start(self, start_seg: int) -> None:
-        """Begin writing at start_seg (used for --start-time) if nothing has been written yet."""
-        if self.is_fresh() and start_seg > 0:
+        """
+        Begin writing at start_seg (used for --start-time) if nothing has been written yet. Only moves
+        forward: the start may already have been moved to the oldest available segment (advance_to).
+        """
+        if self.state.get('file_size', 0) == 0 and start_seg - 1 > self.last_written:
             self.state['last_written'] = start_seg - 1
+            for old in [s for s in self.pending if s < start_seg]:
+                self.pending.pop(old, None)
 
     def has(self, seg: int) -> bool:
         return seg <= self.last_written or seg in self.pending
@@ -1111,6 +1127,8 @@ class StreamDownloaderBase:
             self.kill_all = threading.Event()
             self.kill_this = threading.Event()
         self._local_stats: dict = {}
+        # The stats of this download once another one uses the coordinator's entry (see _retire_stats)
+        self._retired_stats: Optional[dict] = kwargs.get('stats')
 
         self.options: dict = dict(options or {})
         self.info_dict: dict = info_dict
@@ -1199,6 +1217,14 @@ class StreamDownloaderBase:
         self.is_members_error: bool = False
         self.refresh_retries: int = 0
         self.following_manifest_thread: Optional[threading.Thread] = None
+        # Set once the stream continues under a new manifest: this one gets no more segments or URLs,
+        # so the ones still available are downloaded with the known URLs (see _finish_superseded)
+        self.manifest_superseded: bool = False
+        # URLs left because they were refused, and when (time.monotonic(), see _use_retained_url).
+        # Stream recovery still uses them
+        self._abandoned_urls: dict[str, float] = {}
+        # Status of the last header probe (None: no answer), see get_Headers
+        self._last_probe_status: Optional[int] = None
         self._background_refresh = BackgroundRefresh()
         self._last_head_time: Optional[float] = None
         # SQLite connections may only be used by the thread that created them
@@ -1209,6 +1235,8 @@ class StreamDownloaderBase:
         self.start_seg: int = 0
         self.end_seg: float = float('inf')
         self._window_seconds: Optional[tuple[float, Optional[float]]] = None
+        # Set if the stream restarted after the end of the window (see _window_for_new_manifest)
+        self._window_ended: bool = False
         self._window_resolved: bool = self.start_time is None and self.end_time is None and self.capture_duration is None
         # Oldest segment YouTube still keeps (see _apply_dvr_window); start_seg never goes below it
         self._dvr_floor: int = 0
@@ -1271,9 +1299,16 @@ class StreamDownloaderBase:
 
     def _stats(self) -> dict:
         """Stats dictionary of this format (shared with the coordinator for printing)."""
+        if self._retired_stats is not None:
+            return self._retired_stats
         if self.livestream_coordinator:
             return self.livestream_coordinator.stats.setdefault(self.type, {})
         return self._local_stats.setdefault(self.type, {})
+
+    def _retire_stats(self) -> None:
+        """The progress shown is the new manifest's from now on: keep this download's stats apart from it."""
+        if self.livestream_coordinator and self._retired_stats is None:
+            self._retired_stats = self.livestream_coordinator.retire_stats(self.type)
 
     def _graceful_stop_requested(self) -> bool:
         return bool(self.livestream_coordinator and self.livestream_coordinator.graceful_stop.is_set())
@@ -1355,8 +1390,10 @@ class StreamDownloaderBase:
     def get_Headers(self, url, client: Optional[httpx.Client] = None) -> Optional[httpx.Headers]:
         """Probe `url` for its response headers (see _probe_headers) and track 401/403 responses."""
         client = client if (client is not None and not client.is_closed) else self._ensure_client()
+        self._last_probe_status = None
         try:
             response = self._probe_headers(client, str(url))
+            self._last_probe_status = response.status_code
             # 200 and 204 responses appear to have valid headers so far
             if response.status_code in (200, 204):
                 self.is_403 = self.is_401 = False
@@ -1375,6 +1412,89 @@ class StreamDownloaderBase:
             self.logger.exception(colour(e, RED))
         return None
 
+    def _url_problem(self, url: YoutubeURL.YoutubeURL) -> Optional[str]:
+        """Why `url` can't be used, found with one header probe (None: it works). Raises on network errors."""
+        response = self._probe_headers(self._ensure_client(), str(url))
+        status = response.status_code
+        if status in (401, 403, 404, 410):
+            return f"answers {status}"
+        if status in (200, 204) and _int_header(response.headers, "X-Head-Seqnum") is None:
+            return "doesn't report the stream head"
+        return None
+
+    def _current_url_refused(self) -> Optional[bool]:
+        """
+        Check the current URL after a 401/403, which may have been a single segment's: with a header
+        probe and a request for the newest segment (closed before its body is read), as a URL can
+        pass the probe while its segments are refused. If it works, the 401/403 flags are cleared.
+        Returns None if it can't be told (network error).
+        """
+        try:
+            if self._url_problem(self.stream_url) is not None:
+                return True
+            if self.latest_sequence >= 0:
+                with self._ensure_client().stream("GET", self.stream_url.segment(self.latest_sequence)) as response:
+                    if response.status_code in (401, 403):
+                        return True
+        except KeyboardInterrupt:
+            raise
+        except Exception as e:
+            self.logger.debug(f"({self.format}) Unable to check the current URL: {e}")
+            return None
+        self.is_403 = self.is_401 = False
+        return False
+
+    def _leave_refused_url(self) -> bool:
+        """
+        After 401/403s: move to an earlier URL, unless the current one works after all.
+        Returns False if no URL is known to work.
+        """
+        if self._current_url_refused() is False:
+            self.logger.debug(f"({self.format}) The current URL still works")
+            return True
+        return self._use_retained_url()
+
+    def _use_retained_url(self, min_left: float = 0.0) -> bool:
+        """
+        Switch to another URL of this format that works, the one valid for longest first. Every URL
+        used is kept in stream_urls until it expires, as an older one often keeps working when the
+        newest is refused (a broken extraction, the video turning private or members-only).
+        min_left: the current URL is about to expire: only consider URLs valid for at least this many
+            more seconds. Without it the current URL was refused, and a URL that was refused in the
+            last REFUSED_URL_RETRY_SECONDS isn't considered, so it can't alternate between failing URLs.
+        """
+        usable_until = time.time() + min_left
+        refused_since = time.monotonic() - REFUSED_URL_RETRY_SECONDS
+
+        def recently_refused(url: YoutubeURL.YoutubeURL) -> bool:
+            return min_left <= 0 and self._abandoned_urls.get(str(url), float('-inf')) > refused_since
+
+        def expiry(url: YoutubeURL.YoutubeURL) -> float:
+            expire = self.get_expire_time(url)
+            return float('inf') if expire is None else float(expire)
+
+        for url in sorted(reversed(self.stream_urls), key=expiry, reverse=True):
+            if str(url) == str(self.stream_url) or recently_refused(url) or not self._url_is_valid(url, usable_until):
+                continue
+            try:
+                # Anything but a success (e.g. a 5xx) is no reason to switch
+                response = self._probe_headers(self._ensure_client(), str(url))
+            except KeyboardInterrupt:
+                raise
+            except Exception as e:
+                self.logger.debug(f"({self.format}) Unable to check earlier URL {url!r}: {e}")
+                continue
+            if response.status_code not in (200, 204) or _int_header(response.headers, "X-Head-Seqnum") is None:
+                continue
+            self.logger.warning(f"({self.format}) Continuing with an earlier stream URL that still works: {url!r}")
+            if min_left <= 0:
+                self._abandoned_urls[str(self.stream_url)] = time.monotonic()
+            self.stream_url = url
+            self.is_403 = self.is_401 = False
+            self._apply_head_headers(response.headers)
+            return True
+        return False
+
     def _refreshed_url_usable(self, new_url: YoutubeURL.YoutubeURL) -> bool:
         """
         Check a refreshed URL before it replaces the current one. A broken extraction (a missing
@@ -1387,17 +1507,13 @@ class StreamDownloaderBase:
         if not self._url_is_valid(self.stream_url, now + REFRESH_VALIDATE_EXPIRY_MARGIN) or self.is_403 or self.is_401:
             return True
         try:
-            response = self._probe_headers(self._ensure_client(), str(new_url))
+            reason = self._url_problem(new_url)
         except KeyboardInterrupt:
             raise
         except Exception as e:
             self.logger.debug(f"({self.format}) Unable to check the refreshed URL ({e}), using it")
             return True
-        status = response.status_code
-        refused = status in (401, 403, 404, 410)
-        no_head = status in (200, 204) and _int_header(response.headers, "X-Head-Seqnum") is None
-        if refused or no_head:
-            reason = f"answers {status}" if refused else "doesn't report the stream head"
+        if reason:
             expires = datetime.fromtimestamp(int(self.stream_url.expire)).strftime('%Y-%m-%d %H:%M:%S') if self.stream_url.expire else "unknown"
             self.logger.warning(f"({self.format}) The refreshed URL {reason}; keeping the current URL, which still works (expires {expires})")
             return False
@@ -1709,13 +1825,14 @@ class StreamDownloaderBase:
         now = time.time()
         self.stream_urls = [url for url in self.unique_stream_urls(self.stream_urls) if self._url_is_valid(url, now)]
 
-        # By this stage, a stream would have a URL. Keep using it if the video becomes private or a membership
         # The live chat asks for an early refresh (see LiveStreamDownloader.request_refresh)
         requested = (self.livestream_coordinator is not None
                      and getattr(self.livestream_coordinator, "refresh_requested_at", 0.0) > self.url_checked)
         due = now >= self.next_refresh_at or requested
         recent_403 = (now - self.url_checked >= REFRESH_403_AFTER_SECONDS and self.is_403)
-        if (due or recent_403 or len(self.stream_urls) <= 0) and not self.is_private:
+        # A private video keeps being downloaded with the known URLs: only check now and then whether it
+        # is accessible again (see PRIVATE_RECHECK_INTERVAL)
+        if due or ((recent_403 or len(self.stream_urls) <= 0) and not self.is_private):
             return self.refresh_url(wait=wait)
         return None
 
@@ -1737,8 +1854,9 @@ class StreamDownloaderBase:
         loop iteration to collect the result. With wait=True it blocks until the result is in.
         """
         refresh = self._background_refresh
-        # No new extraction while a manifest-follow thread is active or the download is stopping
-        if not refresh.started and self.following_manifest_thread is None and not self._graceful_stop_requested():
+        # No new extraction once the stream continues under a new manifest or the download is stopping
+        if (not refresh.started and self.following_manifest_thread is None and not self.manifest_superseded
+                and not self._graceful_stop_requested()):
             self.logger.info(f"Starting background URL refresh for {self.format}")
             refresh.start(lambda: self._fetch_refreshed_info(ignore_no_formats))
 
@@ -1757,18 +1875,25 @@ class StreamDownloaderBase:
             # count: it is used without a check once the current URL is close to expiry.
             self.failed_url_refreshes = 0 if self._refresh_found_url else self.failed_url_refreshes + 1
 
+        if (self.is_403 or self.is_401) and len(self.stream_urls) > 1:
+            # Requests were being refused: if that is still so with the URL used now, an earlier one may work
+            if self._current_url_refused():
+                self._use_retained_url()
+
         self.url_checked = time.time()
         self._schedule_next_refresh()
         if self._private_reports == 1:
             # Confirm an unconfirmed "private" report soon (see _on_video_inaccessible)
             self.next_refresh_at = min(self.next_refresh_at, self.url_checked + PRIVATE_CONFIRM_DELAY)
+        if self.is_private:
+            self.next_refresh_at = self.url_checked + PRIVATE_RECHECK_INTERVAL
 
         if self.live_status not in ['is_live', 'is_upcoming']:
             self.logger.debug("Livestream has ended.")
             return RefreshOutcome.ENDED
 
-        expire = self.get_expire_time(self.stream_url)
-        if expire is not None and expire < time.time():
+        # An expired URL of a replaced manifest can't be refreshed; _url_expiring finishes that download
+        if not self.manifest_superseded and not self._url_is_valid(self.stream_url) and not self._use_retained_url():
             raise TimeoutError(f"Video is unavailable and stream url for {self.format} has expired, unable to continue...")
 
         return RefreshOutcome.STILL_LIVE
@@ -1792,7 +1917,8 @@ class StreamDownloaderBase:
             if still_live and self.detect_manifest_change(info_json=info_dict, follow_manifest=follow_manifest) is True:
                 return True
 
-            self._use_refreshed_url(info_dict, expected=still_live)
+            if self._use_refreshed_url(info_dict, expected=still_live, follow_manifest=follow_manifest):
+                return True
             if info_dict:
                 self.info_dict = info_dict
 
@@ -1818,10 +1944,11 @@ class StreamDownloaderBase:
             self.logger.exception(f"Error: {e}")
         return False
 
-    def _use_refreshed_url(self, info_dict: dict, expected: bool = True) -> None:
+    def _use_refreshed_url(self, info_dict: dict, expected: bool = True, follow_manifest: bool = True) -> bool:
         """
         Switch to the fresh URL of this stream's format from a new extraction.
         expected=False (the stream has ended) logs a missing URL at debug rather than as a warning.
+        Returns True if the URL belongs to a new manifest, which is downloaded separately instead.
         """
         resolution = self._same_format_selector()
         try:
@@ -1838,14 +1965,23 @@ class StreamDownloaderBase:
                 self.logger.warning(message)
             else:
                 self.logger.debug(message)
-            return
+            return False
         if stream_url.url_kind != self.stream_url.url_kind:
             # Never expected (the selector matches the kind), but never mix kinds in one download
             self.logger.warning(f"Ignoring refreshed URL of {self.format}: {stream_url.url_kind} URL, downloading {self.stream_url.url_kind}")
-            return
+            return False
+        if stream_url.manifest and stream_url.manifest != self.stream_url.manifest:
+            # The stream restarted and ended again before this refresh. The new manifest has its own
+            # sequence numbers, so its segments must never be mixed into this download.
+            self.logger.warning(f"({self.id}) New manifest for format {self.format} detected after the stream ended, starting a new instance for the new manifest")
+            self._start_new_manifest(info_dict, stream_url, stream_url.manifest, follow_manifest)
+            return True
         self._refresh_found_url = True
+        if self.is_private:
+            self.logger.info(f"{self.id} is accessible again, it is no longer treated as private")
+            self.is_private = False
         if str(stream_url) != str(self.stream_url) and not self._refreshed_url_usable(stream_url):
-            return
+            return False
         if stream_url.protocol != self.stream_url.protocol:
             self.logger.info(f"({self.format}) yt-dlp now lists this format as '{stream_url.protocol}' (was '{self.stream_url.protocol}'), "
                              f"the same {stream_url.url_kind} stream URL, continuing")
@@ -1859,6 +1995,7 @@ class StreamDownloaderBase:
         self.refresh_retries = 0
         self.logger.log(setup_logger.VERBOSE_LEVEL_NUM, f"Refreshed stream URL with {stream_url.format_id} - {stream_url.format_note}")
         self.is_members_error = False
+        return False
 
     def _on_video_inaccessible(self, error: Exception) -> None:
         """
@@ -1891,6 +2028,33 @@ class StreamDownloaderBase:
             self.live_status = "post_live"
 
     # --- New manifest handling ---
+
+    def _window_for_new_manifest(self) -> Optional[dict]:
+        """
+        The time window options for the manifest that replaces this one. The new manifest's time
+        starts at 0 again, so what is left of the window is counted from where this one ended.
+        None if the window ended before that: nothing of the new manifest was asked for.
+        """
+        if not self._window_resolved:
+            # Replaced before the first segment was requested
+            with contextlib.suppress(ValueError):
+                self._try_resolve_window()
+        if self._window_seconds is None:
+            # No window, or nothing is known of this manifest: the options apply as they are
+            return {}
+        head_time = self._last_head_time
+        if head_time is None:
+            head_time = max(0, self.latest_sequence) * self.estimated_segment_duration
+        if self.livestream_coordinator:
+            head_time = self.livestream_coordinator.manifest_end_time((self.id, self.stream_url.manifest), head_time)
+        start, end = self._window_seconds
+        if end is not None and end <= head_time:
+            return None
+        return {
+            "start_time": max(0.0, start - head_time) or None,
+            "end_time": None if end is None else end - head_time,
+            "capture_duration": None,
+        }
 
     def _follow_new_manifest(self, info_json: dict, new_url: YoutubeURL.YoutubeURL, manifest_key, extra_options: Optional[dict] = None) -> None:
         """Start a thread downloading `new_url` into its own files, registered under manifest_key."""
@@ -1946,8 +2110,14 @@ class StreamDownloaderBase:
 
     def _start_new_manifest(self, info_json: dict, new_url: YoutubeURL.YoutubeURL, manifest_key, follow_manifest: bool,
                             extra_options: Optional[dict] = None) -> None:
-        if follow_manifest:
-            self._follow_new_manifest(info_json, new_url, manifest_key=manifest_key, extra_options=extra_options)
+        self.manifest_superseded = True
+        window = self._window_for_new_manifest()
+        if window is None:
+            self.logger.info(f"({self.format}) The requested time window ends before the new manifest, not downloading it")
+            self._window_ended = True
+        if follow_manifest and window is not None:
+            self._retire_stats()
+            self._follow_new_manifest(info_json, new_url, manifest_key=manifest_key, extra_options={**(extra_options or {}), **window})
         else:
             self.store.flush(force=True)
 
@@ -2118,8 +2288,23 @@ class StreamDownloaderBase:
         return None
 
     def stream_has_ended(self) -> bool:
-        """True once yt-dlp reported the stream over; an info dict without live_status counts as live."""
-        return self.live_status in ENDED_LIVE_STATUSES
+        """
+        True once yt-dlp reported the stream over (an info dict without live_status counts as live)
+        or it continues under a new manifest, which ends this one.
+        """
+        return self.manifest_superseded or self.live_status in ENDED_LIVE_STATUSES
+
+    def outcome(self) -> str:
+        """
+        Why a finished download stopped, for the channel monitor: 'window' (everything asked for with
+        --end-time / --capture-duration is there), 'ended' (the stream is over) or 'incomplete' (it may
+        still continue, e.g. its URL expired and couldn't be refreshed).
+        """
+        if self._graceful_stop_requested():
+            return 'incomplete'
+        if self._window_ended or (self.end_seg != float('inf') and self.latest_sequence >= self.end_seg):
+            return 'window'
+        return 'ended' if self.stream_has_ended() else 'incomplete'
 
     def _is_tail_segment(self, seg: int) -> bool:
         """One of the newest ENDED_TAIL_SEGMENTS sequence numbers reported by the server."""
@@ -2233,7 +2418,7 @@ class DownloadStream(StreamDownloaderBase):
     mode_name = "Database"
     # Whether this mode can hand over to StreamRecovery when the stream turns private
     supports_recovery_handoff: bool = True
-    new_manifest_message: str = "Video finished downloading via new manifest"
+    new_manifest_message: str = "The stream continues under a new manifest, finishing the available segments of the previous one"
 
     # --- Live edge scheduling ---
 
@@ -2258,6 +2443,10 @@ class DownloadStream(StreamDownloaderBase):
         self._empty_segments: set[int] = set()
         self._frontier: int = self.store.first_needed()
         self._refresh_result = None
+        # Whether the missing segments of a replaced manifest got their last attempt (see _finish_superseded)
+        self._superseded_retried: bool = False
+        # Header probes the server answered since the last activity (see _wait_for_segments)
+        self._answered_probes: int = 0
         self._apply_dvr_window()
         self._enqueue_up_to(max(self.latest_sequence, self.latest_downloaded_segment))
 
@@ -2309,6 +2498,10 @@ class DownloadStream(StreamDownloaderBase):
     def _pre_iteration(self) -> None:
         previous_url = self.stream_url
         self._refresh_result = self.refresh_Check(wait=False)
+        if self._refresh_result is RefreshOutcome.NEW_MANIFEST:
+            self.logger.info(self.new_manifest_message)
+            # Check for new segments again before deciding that the previous manifest is complete
+            self.wait = 0
         if previous_url != self.stream_url:
             self.logger.debug("Stream URL has been updated, reseting segment retry counts")
             self._reset_retries("New stream URL detected")
@@ -2388,6 +2581,7 @@ class DownloadStream(StreamDownloaderBase):
         # Segments that answered 204 at the end of an ended stream aren't stored, but aren't missing either
         missing = [seg for seg in missing if seg not in empty_set]
         stats = self._stats()
+        stats['manifest'] = self.stream_url.manifest
         if self._graceful_stop_requested():
             # Stopped by the user: the segments not reached yet weren't failures
             stats['segments_written'] = total - len(missing)
@@ -2500,9 +2694,10 @@ class DownloadStream(StreamDownloaderBase):
                 self._background_refresh.wait(0.5)
             return LoopAction.PROCEED
 
-        if self.is_private and (self._has_queued_work() or self._exhausted):
-            # Segments remain (including ones that exhausted their retries on 403s) but the
-            # video is private: hand over to stream recovery where supported
+        if self.is_private and (self.is_403 or self.is_401) and (self._has_queued_work() or self._exhausted):
+            # Segments remain (including ones that exhausted their retries on 403s) but the video is
+            # private and the URL is refused: use an earlier URL or hand over to stream recovery. While
+            # the URL still works, recording continues (recovery would end once it has caught up).
             return self._on_private_with_remaining()
 
         if not self._has_queued_work() and not self.future_to_seg:
@@ -2526,8 +2721,12 @@ class DownloadStream(StreamDownloaderBase):
 
         self.logger.debug(f"No new fragments available for {self.format}, attempted {self.wait} times...")
 
+        if self.manifest_superseded and self.wait > 0 and (self._answered_probes >= SUPERSEDED_IDLE_PROBES
+                                                           or self.wait >= SUPERSEDED_MAX_WAITS):
+            return self._finish_superseded()
+
         # If waited for more than (non-zero) wait limit break. Zero wait limit is intended to keep checking until stream ends
-        if self.wait_limit > 0 and self.wait > self.wait_limit:
+        if self.wait_limit > 0 and self.wait > self.wait_limit and not self.manifest_superseded:
             self.logger.debug("Wait time for new fragment exceeded, ending download...")
             return LoopAction.BREAK
 
@@ -2535,33 +2734,97 @@ class DownloadStream(StreamDownloaderBase):
         # Once the stream is known to have ended, confirm it at the first wait instead (after one
         # more probe of the head found nothing new) rather than idling for minutes.
         periodic = self.wait % REFRESH_EVERY_N_WAITS == 0 and self.wait > 0
+        if self.manifest_superseded:
+            # Its URLs can't be refreshed any more: only check for segments not reported yet
+            return self._wait_for_segments()
         if self.wait >= 1 and self.stream_has_ended() and time.time() - self.url_checked < ENDED_STATUS_MAX_AGE:
             # A recent extraction already said the stream ended, and a head probe found nothing new
             self.logger.debug("Stream has ended and no outstanding segments remain. Ending download process.")
-            return LoopAction.BREAK
+            return self._end_or_recover()
         if periodic or (self.wait == 1 and self.stream_has_ended()):
             previous_url = self.stream_url
             refresh = self.refresh_url(ignore_no_formats=True)
-            if self.is_private:
+            if (self.is_private or self.is_members_error) and previous_url != self.stream_url:
+                # No longer accessible, but an earlier URL still works (see _use_retained_url)
+                self._reset_retries("Earlier stream URL still works")
+                self.wait = 0
+            elif self.is_private:
                 self.logger.debug("Video is private and no more segments are available. Ending...")
-                return LoopAction.BREAK
+                return self._end_or_recover()
             elif self.is_members_error:
                 self.logger.debug("Video turned members only, not accessible and no more segments are available. Ending...")
-                return LoopAction.BREAK
+                return self._end_or_recover()
             elif refresh is RefreshOutcome.ENDED:
                 self.logger.debug("Stream has ended and no outstanding segments remain. Ending download process.")
-                return LoopAction.BREAK
+                return self._end_or_recover()
             elif refresh is RefreshOutcome.NEW_MANIFEST:
                 self.logger.info(self.new_manifest_message)
-                return LoopAction.BREAK
+                self.wait = 0
+                return LoopAction.CONTINUE
             elif previous_url != self.stream_url:
                 self._reset_retries("New stream URL detected")
+        return self._wait_for_segments()
+
+    def _wait_for_segments(self) -> LoopAction:
+        """
+        Wait one interval, then ask the server whether there are new segments. For a replaced
+        manifest, which ends when there are none, only probes that were answered count: after a
+        network error there may be segments nobody has reported yet.
+        """
+        if self.wait == 0:
+            self._answered_probes = 0
         self.smart_sleep(WAIT_INTERVAL_SECONDS)
         self.update_latest_segment(client=self.client)
         self.wait += 1
+        status = self._last_probe_status
+        if self.manifest_superseded and status in (401, 403):
+            previous_url = self.stream_url
+            if not self._leave_refused_url():
+                # Every known URL is refused: nothing more can be learned
+                self._answered_probes += 1
+            elif previous_url != self.stream_url:
+                self._reset_retries("Earlier stream URL still works")
+                self.wait = 0
+        elif status is not None and status < 500:
+            self._answered_probes += 1
         return LoopAction.CONTINUE
 
+    def _end_or_recover(self) -> LoopAction:
+        """
+        Nothing is left to try in the live loop. If the stream became inaccessible while segments
+        are still missing, they go to stream recovery (with every URL kept) instead of being lost.
+        """
+        if self._exhausted and (self.is_private or self.is_members_error or self.is_403):
+            return self._on_private_with_remaining()
+        return LoopAction.BREAK
+
+    def _finish_superseded(self) -> LoopAction:
+        """
+        The stream continues under a new manifest (downloaded by another thread) and this one
+        reports no new segments. Segments that ran out of retries get one last attempt, with stream
+        recovery where supported, before this download ends.
+        """
+        if self._queue and self._queue[0] <= self.end_seg:
+            # Direct mode: segments waiting behind a gap, which is skipped one segment per iteration
+            return LoopAction.CONTINUE
+        if self._exhausted and not self._superseded_retried:
+            self._superseded_retried = True
+            if self._can_hand_over_to_recovery():
+                self.logger.warning(f"({self.format}) {len(self._exhausted)} segment(s) of the previous manifest are missing, moving them to stream recovery")
+                self._handoff_to_recovery(delay=0.0)
+                self._after_recovery()
+            else:
+                if self.is_403 or self.is_401:
+                    self._leave_refused_url()
+                self._reset_retries("Last attempt for the previous manifest")
+            return LoopAction.CONTINUE
+        self.logger.info(f"({self.format}) Finished downloading the previous manifest ({self.stream_url.manifest})")
+        return LoopAction.BREAK
+
     def _on_all_exhausted(self) -> LoopAction:
+        if self.manifest_superseded:
+            # Let in-flight requests finish, then _finish_superseded retries what is missing
+            return LoopAction.PROCEED
         # Don't re-run yt-dlp over and over for segments that are simply gone: only refresh for
         # exhausted segments if the URL hasn't been refreshed recently.
         if time.time() - self.url_checked < EXHAUSTED_REFRESH_MIN_INTERVAL:
@@ -2571,7 +2834,8 @@ class DownloadStream(StreamDownloaderBase):
         refresh = self.refresh_url(ignore_no_formats=True)
         if refresh is RefreshOutcome.NEW_MANIFEST:
             self.logger.info(self.new_manifest_message)
-            return LoopAction.BREAK
+            self.wait = 0
+            return LoopAction.CONTINUE
         if previous_url != self.stream_url:
             # If stream URL has changed, refresh retry count and continue
             self._reset_retries("New stream URL detected")
@@ -2581,7 +2845,7 @@ class DownloadStream(StreamDownloaderBase):
                 # Let in-flight requests finish first
                 return LoopAction.PROCEED
             self.logger.warning("Failed to refresh URL or stream is private/members only, ending...")
-            return LoopAction.BREAK
+            return self._end_or_recover()
         # Same URL and still live: segments may simply not be available yet, try them again
         self._reset_retries("URL refreshed")
         return LoopAction.PROCEED
@@ -2591,11 +2855,17 @@ class DownloadStream(StreamDownloaderBase):
             self.logger.debug("Video is private, waiting for remaining threads to finish before going to stream recovery")
             self.smart_sleep(PRIVATE_DRAIN_WAIT)
             return LoopAction.CONTINUE
-        if self.supports_recovery_handoff and self.stream_url.url_kind == YoutubeURL.URL_KIND_ADAPTIVE:
+        if self.is_403 or self.is_401:
+            previous_url = self.stream_url
+            if self._leave_refused_url():
+                if previous_url != self.stream_url:
+                    self._reset_retries("Earlier stream URL still works")
+                return LoopAction.CONTINUE
+        if self._can_hand_over_to_recovery():
             self.logger.debug("Video is private and still has segments remaining, moving to stream recovery")
             self._handoff_to_recovery()
         else:
-            self.logger.warning(f"{self.format} - Stream is now private and segments remain. Current stream protocol does not support stream recovery, ending...")
+            self.logger.warning(f"{self.format} - Stream is now inaccessible and segments remain. The current download mode or stream protocol does not support stream recovery, ending...")
         return LoopAction.BREAK
 
     def _url_expiry_left(self) -> Optional[float]:
@@ -2621,7 +2891,7 @@ class DownloadStream(StreamDownloaderBase):
         otherwise within EXPIRY_FINISH_MARGIN.
         """
         left = self._url_expiry_left()
-        if left is None or self.failed_url_refreshes < 1 or left > EXPIRY_RECOVERY_MARGIN:
+        if left is None or left > EXPIRY_RECOVERY_MARGIN or (self.failed_url_refreshes < 1 and not self.manifest_superseded):
             return False
         return left <= EXPIRY_FINISH_MARGIN or self._recovery_useful()
 
@@ -2631,7 +2901,9 @@ class DownloadStream(StreamDownloaderBase):
                 and self._has_backlog())
 
     def _can_hand_over_to_recovery(self) -> bool:
-        return self.supports_recovery_handoff and self.stream_url.url_kind == YoutubeURL.URL_KIND_ADAPTIVE
+        # Recovery opens the database itself, so an in-memory one (lost when closed) can't be handed over
+        return (self.supports_recovery_handoff and not self.database_in_memory
+                and self.stream_url.url_kind == YoutubeURL.URL_KIND_ADAPTIVE)
 
     def _on_url_expiring(self) -> LoopAction:
         """
@@ -2642,6 +2914,10 @@ class DownloadStream(StreamDownloaderBase):
         """
         if self.future_to_seg:
             self.smart_sleep(min(PRIVATE_DRAIN_WAIT, 1.0))
+            return LoopAction.CONTINUE
+        if self._use_retained_url(min_left=EXPIRY_RECOVERY_MARGIN):
+            # An earlier URL is valid for longer (URLs of different extractions can expire at different times)
+            self._reset_retries("Earlier stream URL still valid")
             return LoopAction.CONTINUE
         left = max(0.0, self._url_expiry_left() or 0.0)
         if self._recovery_useful():
@@ -2705,7 +2981,7 @@ class DownloadStream(StreamDownloaderBase):
             try:
                 with StreamRecovery(info_dict=self.info_dict, stream_url=self.stream_url, options=recovery_options,
                                     livestream_coordinator=self.livestream_coordinator, stream_urls=self.stream_urls,
-                                    live_status=self.live_status,
+                                    live_status=self.live_status, stats=self._retired_stats,
                                     segment_range=(self.start_seg, self.end_seg)) as recovery:
                     recovery.type = self.type
                     recovery.live_dl()
@@ -2745,7 +3021,6 @@ class DownloadStreamDirect(DownloadStream):
     """Live edge download written directly to the .ts file in sequence order (no database)."""
     mode_name = "Direct Mode"
     supports_recovery_handoff = False
-    new_manifest_message = "Video has new manifest. This cannot be handled by current implementation of Direct to .ts implementation"
 
     def __init__(self, info_dict, stream_url: YoutubeURL.YoutubeURL, options=None, livestream_coordinator: LiveStreamDownloader = None, **kwargs):
         super().__init__(info_dict=info_dict, stream_url=stream_url, options=options, livestream_coordinator=livestream_coordinator, **kwargs)
@@ -2777,6 +3052,9 @@ class DownloadStreamDirect(DownloadStream):
         self._frontier = max(self._frontier, self.store.first_needed())
 
     def _before_evaluate(self) -> None:
+        # The start is recalculated as the segment duration estimate is refined: until something is
+        # written, don't wait for segments that are before it now (they aren't requested any more)
+        self.store.set_start(self.start_seg)
         # Original direct-mode behaviour: once the next segment to write has exceeded its retries,
         # give up on it and advance so later segments can be written.
         next_seg = self.store.last_written + 1
@@ -2856,7 +3134,7 @@ class StreamRecovery(StreamDownloaderBase):
         self.logger.debug(f"Recovery - Resolution: {self.resolution}, Format: {self.format}")
         self.logger.debug(f"Number of stream URLs available: {len(self.stream_urls)}")
         # Ensure stats are set for the correct type
-        if self.livestream_coordinator:
+        if self.livestream_coordinator and self._retired_stats is None:
             self.livestream_coordinator.stats[self.type] = {}
 
     def _initial_stream_urls(self, stream_url, kwargs) -> list[YoutubeURL.YoutubeURL]:
@@ -3120,6 +3398,11 @@ def _make_merger(ydl, ffmpeg_command_file: FileInfo):
             self.ffmpeg_command_file = ffmpeg_command_file
             super().__init__(downloader=downloader)
 
+        @classmethod
+        def pp_key(cls):
+            # So --postprocessor-args "Merger:..." applies, as for yt-dlp's own merge
+            return 'Merger'
+
         @PostProcessor._restrict_to()
         def run(self, info):
             super().run(info)
@@ -3355,6 +3638,10 @@ class LiveStreamDownloader:
             "streams": {}
         }
         self.stats: dict = {}
+        # Final stats of manifests replaced by a newer one, as {"video" or "audio": stats} (see retire_stats)
+        self.previous_stats: list[dict] = []
+        # How each stream download ended (see StreamDownloaderBase.outcome)
+        self.outcomes: list[str] = []
 
         self.refresh_json: dict = {}
         self.live_status: str = ""
@@ -3380,6 +3667,8 @@ class LiveStreamDownloader:
 
         self._time_reference: Optional[float] = None
         self._time_reference_lock = threading.Lock()
+        # Length of each replaced manifest in stream seconds (see manifest_end_time)
+        self._manifest_end_times: dict = {}
         # Oldest available segment per (video id, manifest), see StreamDownloaderBase._apply_dvr_window
         self._dvr_floors: dict = {}
         self._dvr_floor_lock = threading.Lock()
@@ -3444,6 +3733,27 @@ class LiveStreamDownloader:
                 self._time_reference = float(head_time)
                 self.logger.debug(f"Live edge reference for relative start/end times: {self._time_reference:.0f}s")
             return self._time_reference
+
+    def manifest_end_time(self, key, head_time: float) -> float:
+        """
+        Where (stream seconds) a replaced manifest ended, used to continue a time window in the new
+        one. As above, the first format to ask sets it for all of them.
+        """
+        with self._time_reference_lock:
+            return self._manifest_end_times.setdefault(key, float(head_time))
+
+    def retire_stats(self, stream_type: str) -> dict:
+        """Give a format's new manifest its own stats entry. Returns the old entry, for the previous manifest."""
+        stats = self.stats.get(stream_type) or {}
+        self.stats[stream_type] = {}
+        self.previous_stats.append({stream_type: stats})
+        return stats
+
+    def outcome(self) -> str:
+        """The outcome of the whole download: that of the least complete stream (see StreamDownloaderBase.outcome)."""
+        if not self.outcomes or 'incomplete' in self.outcomes:
+            return 'incomplete'
+        return 'window' if 'window' in self.outcomes else 'ended'
 
     def note_segment_downloaded(self) -> None:
         """Called by the stream downloaders for every segment downloaded with data."""
@@ -3527,11 +3837,14 @@ class LiveStreamDownloader:
                 downloader.live_dl()
                 file = downloader.finalize()
                 filetype = downloader.type
+                outcome = downloader.outcome()
                 if isinstance(downloader.store, SQLiteSegmentStore):
                     self._dispose_database(downloader, current_options)
             self._register_stream_file(manifest, file, filetype)
+            self.outcomes.append(outcome)
             return file, filetype
         except Exception:
+            self.outcomes.append('incomplete')
             self.logger.exception("Unexpected error occurred while downloading stream")
             raise
 
@@ -3604,23 +3917,38 @@ class LiveStreamDownloader:
                 raise
 
         self.stats["status"] = "Muxing"
-        self.create_mp4(file_names=self.file_names, info_dict=info_dict, options=options)
+        mux_error: Optional[Exception] = None
+        try:
+            self.create_mp4(file_names=self.file_names, info_dict=info_dict, options=options)
+        except Exception as e:
+            if not any(stream.get('merged') for stream in self.file_names["streams"].values()):
+                raise
+            # Other manifests of a restarted stream were merged: move those before reporting the error
+            mux_error = e
 
         self.stats["status"] = "Moving"
         self._refresh_live_chat_snapshot()
         self.move_to_final(options=options, output_file=output_file, file_names=self.file_names)
         self._cleanup_live_chat_sources(f"{output_file}.live_chat.zip")
+        if mux_error is not None:
+            raise mux_error
         self.stats["status"] = "Finished"
 
     def _compare_format_segments(self) -> None:
         """Warn when video and audio ended up with clearly different numbers of segments (as ytarchive does)."""
-        video, audio = self.stats.get('video') or {}, self.stats.get('audio') or {}
-        if 'segments_written' not in video or 'segments_written' not in audio:
-            return
-        difference = abs(video['segments_written'] - audio['segments_written'])
-        if difference > 1:
-            self.logger.warning(f"Video has {video['segments_written']} segments and audio {audio['segments_written']}: "
-                                f"the merged file may have audio and video out of sync where segments are missing")
+        by_manifest: dict = {}
+        for entry in [*self.previous_stats, self.stats]:
+            for key in ('video', 'audio'):
+                stats = entry.get(key) or {}
+                if 'segments_written' in stats:
+                    counts = by_manifest.setdefault(stats.get('manifest'), {})
+                    # Two formats of the same type under one manifest: the more complete one
+                    counts[key] = max(stats['segments_written'], counts.get(key, 0))
+        for manifest, counts in by_manifest.items():
+            if len(counts) == 2 and abs(counts['video'] - counts['audio']) > 1:
+                where = f" (manifest {manifest})" if len(by_manifest) > 1 else ""
+                self.logger.warning(f"Video has {counts['video']} segments and audio {counts['audio']}{where}: "
+                                    f"the merged file may have audio and video out of sync where segments are missing")
 
     def _prepare_download_paths(self, info_dict: dict, options: dict) -> str:
         """
@@ -3819,14 +4147,16 @@ class LiveStreamDownloader:
         maybe_move('live_chat', lambda f: f"{output_file}.live_chat.zip")
 
         # special: databases = list
-        try:
-            for f in file_names.get('databases', []):
-                dest = f"{output_file}.{f._format}{f.suffix}"
-                if str(f).strip() != str(dest).strip():
+        for f in file_names.get('databases', []):
+            try:
+                # The temp name is kept: it has the output name, the format and, for a restarted
+                # stream, the manifest, so the databases of several manifests don't replace each other
+                dest = os.path.join(out_dir, os.path.basename(str(f)))
+                if os.path.abspath(str(f).strip()) != os.path.abspath(dest.strip()):
                     self.logger.info(f"Moving {f.absolute()} -> {dest}")
                     shutil.move(f.absolute(), dest)
-        except Exception as e:
-            self.logger.exception(f"unable to move database files: {e}")
+            except Exception as e:
+                self.logger.exception(f"unable to move database file {f}: {e}")
 
         self.logger.info("Finished moving files from temporary directory to output destination")
 
@@ -4237,14 +4567,14 @@ class LiveStreamDownloader:
 
     # --- Muxing ---
 
-    def _ensure_png_or_jpeg_thumbnail(self, file_names: dict) -> None:
+    def _ensure_png_or_jpeg_thumbnail(self, file_names: dict, ffmpeg_location: Optional[str] = None) -> None:
         """Convert the thumbnail to PNG with ffmpeg unless it already is JPEG or PNG (e.g. WebP)."""
         mime_type, _ = _guess_mime_type(file_names.get('thumbnail'))
         if str(mime_type) in ("image/jpeg", "image/png"):
             return
         self.logger.info(f"{file_names.get('thumbnail').name} is not a JPG or PNG file, converting to png")
         png_thumbnail = file_names.get('thumbnail').with_suffix(".png")
-        thumbnail_conversion = ['ffmpeg', '-y', '-hide_banner', '-nostdin', '-loglevel', 'error', '-stats',
+        thumbnail_conversion = [ffmpeg_tool('ffmpeg', ffmpeg_location) or 'ffmpeg', '-y', '-hide_banner', '-nostdin', '-loglevel', 'error', '-stats',
                                 "-i", str(file_names.get('thumbnail').absolute()), "-c", "png", "-compression_level", "9",
                                 "-pred", "mixed", str(png_thumbnail.absolute())]
         try:
@@ -4265,19 +4595,44 @@ class LiveStreamDownloader:
         Mux the downloaded .ts files of each manifest with ffmpeg (with --no-merge only the ffmpeg
         command is written). The merged file is written in the temp folder; move_to_final moves it
         to the output location once all files are finished.
+        A manifest that can't be muxed doesn't stop the others; its error is raised at the end.
         """
         self.logger.log(setup_logger.VERBOSE_LEVEL_NUM, f"Files: {json.dumps(self.file_names, default=lambda o: o.to_dict())}\n")
 
         stream_manifests = list(self.file_names["streams"].items())
         ext = "." + str(options.get("ext") or info_dict.get('ext') or 'mp4').strip(" .")
+        first_error: Optional[Exception] = None
         for manifest, stream in stream_manifests:
             output_path = base_output_path(options, info_dict)
             if len(stream_manifests) > 1:
                 # A stream that restarted has one set of files per manifest
                 output_path = f"{output_path}.{manifest}"
             output_path = self._with_ext(output_path, ext)
-            self._mux_manifest(manifest, stream, output_path, ext, file_names, info_dict, options)
+            try:
+                self._mux_manifest(manifest, stream, output_path, ext, file_names, info_dict, options)
+            except Exception as e:
+                self.logger.error(f"Unable to merge the files of manifest {manifest}: {type(e).__name__}: {e}")
+                first_error = first_error or e
+        if first_error is not None:
+            raise first_error
         return file_names
+
+    @staticmethod
+    def _ffmpeg_options(options: dict) -> dict:
+        """The user's yt-dlp options that apply to running ffmpeg (--ffmpeg-location, --postprocessor-args)."""
+        ytdlp_options = _opt(options, 'ytdlp_options', 'yt_dlp_options')
+        if not isinstance(ytdlp_options, dict):
+            return {}
+        return {key: ytdlp_options[key] for key in ('ffmpeg_location', 'postprocessor_args') if ytdlp_options.get(key)}
+
+    def _drop_empty_files(self, manifest, stream: dict) -> None:
+        """Remove .ts files without any data (e.g. of a restart that never got a segment): ffmpeg fails on them."""
+        for key in ("video", "audio"):
+            file: Optional[FileInfo] = stream.get(key)
+            if file and not (file.exists() and file.stat().st_size > 0):
+                self.logger.warning(f"No {key} was downloaded for manifest {manifest}, leaving it out of the merged file")
+                _remove_file(str(file.absolute()), self.logger)
+                stream.pop(key)
 
     def _mux_manifest(self, manifest, stream: dict, output_path: str, ext: str, file_names: dict, info_dict: dict,
                       options: dict) -> None:
@@ -4289,22 +4644,24 @@ class LiveStreamDownloader:
             'quiet': True,
             'outtmpl': output_path,
             'logger': YoutubeURL.PrefixedYTDLPLogger("ffmpeg", logger=self.logger),
+            **self._ffmpeg_options(options),
         }
+        self._drop_empty_files(manifest, stream)
+        # yt-dlp's metadata helpers read the formats from info_dict["requested_formats"]
+        info_dict["requested_formats"] = self._requested_formats(stream)
+        if not info_dict["requested_formats"]:
+            self.logger.error(f"No downloaded streams to merge for manifest {manifest}")
+            return
+
         with yt_dlp.YoutubeDL(ydl_opts) as ydl:
             ffmpeg_command_file = FileInfo(f"{output_path}.ffmpeg.txt", file_type='ffmpeg_command')
             file_names["streams"][manifest]['ffmpeg_cmd'] = ffmpeg_command_file
             merger = MuxTool(ydl, ffmpeg_command_file, logger=self.logger)
 
-            # yt-dlp's metadata helpers read the formats from info_dict["requested_formats"]
-            info_dict["requested_formats"] = self._requested_formats(stream)
-            if not info_dict["requested_formats"]:
-                self.logger.error(f"No downloaded streams to merge for manifest {manifest}")
-                return
-
             mux = FFmpegMuxArgs(inputs=[fmt["filepath"] for fmt in info_dict["requested_formats"]])
             self._add_stream_maps(mux, info_dict["requested_formats"], merger)
             if file_names.get('thumbnail', None) and options.get('embed_thumbnail', True):
-                self._add_thumbnail(mux, file_names, ext)
+                self._add_thumbnail(mux, file_names, ext, merger.ffmpeg_location)
             if merger.add_metadata:
                 mux.args.extend(merger.metadata_args(info_dict))
             if merger.add_infojson:
@@ -4373,13 +4730,13 @@ class LiveStreamDownloader:
                     mux.args.extend([f'-metadata:s:v:{mux.video_streams}', f'comment={fmt.get("format")}'])
                 mux.video_streams += 1
 
-    def _add_thumbnail(self, mux: FFmpegMuxArgs, file_names: dict, ext: str) -> None:
+    def _add_thumbnail(self, mux: FFmpegMuxArgs, file_names: dict, ext: str, ffmpeg_location: Optional[str] = None) -> None:
         """Embed the thumbnail: as an attachment for .mkv, otherwise as an attached picture video stream."""
         if not file_names['thumbnail'].exists():
             self.logger.error(f"Thumbnail file: {file_names['thumbnail'].absolute()} is missing, continuing without embedding")
             return
         # May replace file_names['thumbnail'] with a converted .png
-        self._ensure_png_or_jpeg_thumbnail(file_names)
+        self._ensure_png_or_jpeg_thumbnail(file_names, ffmpeg_location)
         thumbnail: FileInfo = file_names['thumbnail']
         if ext.lower() == ".mkv":
             mime_type, _ = _guess_mime_type(thumbnail)

@@ -865,6 +865,83 @@ class DownloadReportTests(unittest.TestCase):
             coordinator._compare_format_segments()
 
 
+    def test_mismatch_is_checked_per_manifest(self):
+        coordinator = download_Live.LiveStreamDownloader(logger=LOGGER)
+        # The video found the new manifest, the audio had already ended
+        coordinator.previous_stats = [{"video": {"segments_written": 100, "manifest": "1"}}]
+        coordinator.stats = {"video": {"segments_written": 5, "manifest": "2"}, "audio": {"segments_written": 100, "manifest": "1"}}
+        with self.assertNoLogs(LOGGER, level="WARNING"):
+            coordinator._compare_format_segments()
+        coordinator.previous_stats[0]["video"]["segments_written"] = 90
+        with self.assertLogs(LOGGER, level="WARNING"):
+            coordinator._compare_format_segments()
+
+
+class MonitorDownloadedTests(unittest.TestCase):
+    """The channel monitor doesn't download a stream again that it already has."""
+
+    def poll(self, outcomes: dict, live_status: str, calls: list, cache=None) -> list:
+        from unittest import mock
+        import threading
+        import runner
+        started = []
+
+        class FakeYDL:
+            def __init__(self, params=None):
+                pass
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *exc):
+                return False
+
+            def extract_info(self, url, download=False, process=True):
+                if "playlist" in url:
+                    return {"entries": [{"id": "vid", "url": "vid"}]}
+                calls.append(url)
+                return {"id": "vid", "live_status": live_status}
+
+        threads: dict = {}
+        with mock.patch.object(monitor_channel, "YoutubeDL", FakeYDL), \
+                mock.patch.object(monitor_channel, "status_cache", cache or monitor_channel.VideoStatusCache()), \
+                mock.patch.object(runner, "main", side_effect=lambda video_id, **kwargs: started.append(video_id)):
+            runner._start_downloads_for_new_streams(monitor_channel, "UCx", "streams", {}, LOGGER, threads, outcomes)
+            for thread in threads.values():
+                self.assertIsInstance(thread, threading.Thread)
+                thread.join()
+        return started
+
+    def test_ended_stream_is_not_downloaded_again(self):
+        calls, cache = [], monitor_channel.VideoStatusCache()
+        self.assertEqual(self.poll({}, "post_live", calls), ["vid"])
+        self.assertEqual(self.poll({"vid": "ended"}, "post_live", calls, cache), [])
+        # Nor extracted on every check
+        calls.clear()
+        self.assertEqual(self.poll({"vid": "ended"}, "post_live", calls, cache), [])
+        self.assertEqual(calls, [])
+
+    def test_incomplete_or_continued_stream_is_downloaded_again(self):
+        self.assertEqual(self.poll({"vid": "incomplete"}, "post_live", []), ["vid"])
+        self.assertEqual(self.poll({"vid": "ended"}, "is_live", []), ["vid"])
+
+    def test_finished_time_window_is_not_downloaded_again(self):
+        self.assertEqual(self.poll({"vid": "window"}, "is_live", []), [])
+
+    def test_main_reports_the_outcome_even_if_merging_failed(self):
+        from unittest import mock
+        import runner
+        outcomes: dict = {}
+        with mock.patch.object(download_Live.LiveStreamDownloader, "download_segments", autospec=True) as download:
+            def fail(self, **kwargs):
+                self.outcomes.append("ended")
+                raise RuntimeError("ffmpeg failed")
+            download.side_effect = fail
+            with self.assertRaises(RuntimeError):
+                runner.main("vid", options={"log_level": "CRITICAL"}, info_dict={"id": "vid"}, outcomes=outcomes)
+        self.assertEqual(outcomes, {"vid": "ended"})
+
+
 class BaseOutputPathTests(unittest.TestCase):
     def test_uses_temp_then_download_folder(self):
         info = {"id": "abcdefghijk"}

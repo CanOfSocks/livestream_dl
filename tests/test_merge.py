@@ -120,6 +120,51 @@ class FullPipelineTest(unittest.TestCase):
             with open(command_file, encoding="utf-8") as f:
                 self.assertIn(os.path.basename(FFMPEG).lower(), f.read().lower())
 
+    def _ts_files(self, coordinator, manifest: str, empty: bool = False) -> None:
+        for itag, kind, codecs in ((VIDEO_ITAG, "video", {"vcodec": "avc1", "acodec": "none"}),
+                                   (AUDIO_ITAG, "audio", {"vcodec": "none", "acodec": "mp4a.40.2"})):
+            path = os.path.join(self.tmp, "temp", f"out.{manifest}.{itag}.ts")
+            os.makedirs(os.path.dirname(path), exist_ok=True)
+            with open(path, "wb") as f:
+                if not empty:
+                    f.write(b"".join(download_Live.clean_segment(s, first=(i == 0)) for i, s in enumerate(self.media[itag])))
+            coordinator._register_stream_file(manifest, download_Live.FileInfo(path, file_type=kind, format=str(itag), **codecs), kind)
+
+    def _mux_options(self, **extra) -> dict:
+        return {"filename": "out", "temp_folder": os.path.join(self.tmp, "temp"), **extra}
+
+    def test_empty_manifest_does_not_stop_the_others(self):
+        coordinator = download_Live.LiveStreamDownloader(logger=LOGGER)
+        self._ts_files(coordinator, "2", empty=True)
+        self._ts_files(coordinator, "1")
+        coordinator.create_mp4(coordinator.file_names, {"id": VIDEO_ID}, self._mux_options())
+        self.assertNotIn("merged", coordinator.file_names["streams"]["2"])
+        self.assertTrue(coordinator.file_names["streams"]["1"]["merged"].exists())
+
+    def test_failed_manifest_is_reported_after_the_others(self):
+        coordinator = download_Live.LiveStreamDownloader(logger=LOGGER)
+        self._ts_files(coordinator, "2")
+        self._ts_files(coordinator, "1")
+        with open(str(coordinator.file_names["streams"]["2"]["video"]), "wb") as f:
+            f.write(b"not a video")
+        with self.assertRaises(Exception):
+            coordinator.create_mp4(coordinator.file_names, {"id": VIDEO_ID}, self._mux_options())
+        self.assertTrue(coordinator.file_names["streams"]["1"]["merged"].exists())
+        # The files that couldn't be merged are kept
+        self.assertTrue(coordinator.file_names["streams"]["2"]["audio"].exists())
+
+    def test_yt_dlp_ffmpeg_options_apply_to_the_merge(self):
+        from unittest import mock
+        coordinator = download_Live.LiveStreamDownloader(logger=LOGGER)
+        self._ts_files(coordinator, "1")
+        ytdlp_options = getUrls.cli_to_ytdlp_options(["--ffmpeg-location", os.path.dirname(FFMPEG),
+                                                      "--postprocessor-args", "Merger:-metadata genre=Merged"])
+        with mock.patch.dict(os.environ, {"PATH": ""}):
+            coordinator.create_mp4(coordinator.file_names, {"id": VIDEO_ID}, self._mux_options(ytdlp_options=ytdlp_options))
+        merged = coordinator.file_names["streams"]["1"]["merged"]
+        probe = subprocess.run([FFPROBE, "-v", "error", "-show_format", "-of", "json", str(merged)], capture_output=True, text=True, check=True)
+        self.assertEqual(json.loads(probe.stdout)["format"]["tags"].get("genre"), "Merged")
+
     def _download_merge_and_move(self) -> dict:
         stream = MockStream(total_segments=self.total, initial_head=self.total - 1, segment_duration=0.15,
                             nominal_duration=0.25, segment_provider=lambda itag, sq: self.media[itag][sq])
