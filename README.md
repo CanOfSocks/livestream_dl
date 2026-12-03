@@ -110,6 +110,8 @@ python runner.py --start-time 01:00:00 --end-time 01:30:00 VIDEO_ID
 python runner.py --start-time -10:00 --end-time -00:00 VIDEO_ID
 # From 10 minutes ago until the stream ends
 python runner.py --start-time -10:00 VIDEO_ID
+# Only the next 2 hours, starting now
+python runner.py --start-time=-0 --capture-duration 2:00:00 VIDEO_ID
 ```
 
 **Monitor a channel for streams:**
@@ -167,6 +169,7 @@ python runner.py --monitor-channel --threads 4 --dash --m3u8 --wait-for-video 60
 | `--stop-chat-when-done` | `300` | Max seconds to wait for chat download to finish after stream ends. Chat downloaded so far is still saved if the timeout is reached. |
 | `--start-time` | `None` | Start of the recording in `hh:mm:ss`, `mm:ss` or `ss` (stream time). A negative value such as `-10:00` is relative to the live edge when the download starts. Works with the default, `--direct-to-ts` and `--recovery` modes. (EXPERIMENTAL) |
 | `--end-time` | `None` | End of the recording, same format as `--start-time` (negative values are relative to the live edge when the download starts). (EXPERIMENTAL) |
+| `--capture-duration` | `None` | Stop recording this long (`hh:mm:ss`, `mm:ss` or `ss`) after the live edge at the time the download starts, e.g. `2:00:00` records until 2 hours from now. On its own the recording still begins at the start of the stream; add `--start-time=-0` to record only from now on. Can't be used with `--end-time`. |
 | `--disable-graceful-shutdown` | `False` | Disable graceful shutdown for downloader. Useful for testing when you don't want merging/muxing to be triggered on a keyboard interrupt. |
 
 ### Database & Storage Modes
@@ -187,6 +190,8 @@ python runner.py --monitor-channel --threads 4 --dash --m3u8 --wait-for-video 60
 | `--recovery-failure-tolerance` | `0` | Max number of fragments allowed to fail during recovery without throwing a final error. |
 | `--url-refresh-interval` | `None` | Fixed interval (seconds) to refresh stream URLs with yt-dlp. By default URLs are refreshed ~30 minutes before they expire, minimising yt-dlp requests. |
 | `--url-refresh-jitter` | `300` | Maximum random number of seconds each scheduled URL refresh is brought forward, so many downloads started together don't refresh simultaneously. |
+| `--dvr-window` | `None` (168 hours) | How many hours of a live stream YouTube keeps. Older segments are not requested, so a longer stream is recorded from the oldest segment still available (with a warning). For streams longer than 5 days, that segment is found with a few extra requests (a window under 120 hours is used as given). Set this if YouTube changes its 7 day limit, or use `0` to request every segment. |
+| `--no-live-from-start-fallback` | `False` | Don't extract a second time with `yt-dlp`'s `live_from_start` option when a live stream lists no usable stream URLs. By default this is tried, and the result is remembered for the video so it isn't repeated on every URL refresh. |
 | `--wait-limit` | `1800` | Max wait intervals (~10s each) for new segments after a download has started. If `0`, waits until status changes to `post_live` or `was_live`. Defaults to ~5 hours to avoid URL expiry errors. |
 
 ### Network & Logging
@@ -228,12 +233,13 @@ python runner.py --monitor-channel --threads 4 --dash --m3u8 --wait-for-video 60
 
 ```
 
-usage: runner.py [-h] [--resolution RESOLUTION] [--custom-sort CUSTOM_SORT] [--threads THREADS] [--batch-size BATCH_SIZE] [--segment-retries SEGMENT_RETRIES] [--disable-graceful-shutdown] [--no-merge] [--merge] [--cookies COOKIES] [--output OUTPUT] [--ext EXT] [--temp-folder TEMP_FOLDER]
+usage: runner.py [-h] [--resolution RESOLUTION] [--custom-sort CUSTOM_SORT] [--threads THREADS] [--batch-size BATCH_SIZE] [--segment-retries SEGMENT_RETRIES] [--dvr-window HOURS] [--no-live-from-start-fallback] [--disable-graceful-shutdown] [--no-merge] [--merge] [--cookies COOKIES] [--output OUTPUT] [--ext EXT] [--temp-folder TEMP_FOLDER]
                  [--write-thumbnail] [--embed-thumbnail] [--write-info-json] [--write-description] [--keep-temp-files] [--keep-ts-files] [--live-chat] [--keep-database-file] [--recovery] [--force-recover-merge] [--recovery-failure-tolerance RECOVERY_FAILURE_TOLERANCE]
                  [--wait-limit WAIT_LIMIT] [--database-in-memory] [--direct-to-ts] [--wait-for-video WAIT_FOR_VIDEO] [--json-file JSON_FILE] [--remove-ip-from-json] [--clean-urls] [--clean-info-json] [--log-level {DEBUG,VERBOSE,INFO,WARNING,ERROR,CRITICAL}] [--no-console]
                  [--log-file LOG_FILE] [--log-rotate-when LOG_ROTATE_WHEN] [--log-rotate-interval LOG_ROTATE_INTERVAL] [--log-backup-count LOG_BACKUP_COUNT] [--redact-ips] [--write-ffmpeg-command] [--stats-as-json] [--ytdlp-options YTDLP_OPTIONS]
                  [--ytdlp-log-level {DEBUG,VERBOSE,INFO,WARNING,ERROR,CRITICAL}] [--dash] [--m3u8] [--force-m3u8] [--proxy PROXY] [--ipv4 | --ipv6] [--stop-chat-when-done STOP_CHAT_WHEN_DONE] [--new-line] [--ytdlp-command-line-options YTDLP_COMMAND_LINE_OPTIONS] [--start-time START_TIME]
-                 [--end-time END_TIME] [--monitor-channel] [--members-only] [--use-stream-tab] [--upcoming-lookahead UPCOMING_LOOKAHEAD] [--playlist-items PLAYLIST_ITEMS]
+                 [--end-time END_TIME] [--capture-duration CAPTURE_DURATION] [--url-refresh-interval URL_REFRESH_INTERVAL] [--url-refresh-jitter URL_REFRESH_JITTER]
+                 [--temp-db-journal {wal,truncate}] [--monitor-channel] [--members-only] [--use-stream-tab] [--upcoming-lookahead UPCOMING_LOOKAHEAD] [--playlist-items PLAYLIST_ITEMS]
                  [ID]
 
 Download YouTube livestreams (https://github.com/CanOfSocks/livestream_dl)
@@ -252,6 +258,11 @@ options:
                         Number of segments before the temporary database is committed to disk. This is useful for reducing disk access instances. (type: int) (default: 5)
   --segment-retries SEGMENT_RETRIES
                         Number of times to retry grabbing a segment. (type: int) (default: 10)
+  --dvr-window HOURS    YouTube only keeps the last 7 days (168 hours) of a live stream. Segments older than this are not requested; for streams longer than 5 days the oldest available segment is
+                        also checked with a few requests. Set this if YouTube changes the limit, or 0 to request every segment. (type: float)
+  --no-live-from-start-fallback
+                        Don't retry an extraction that gives no live stream URLs with yt-dlp's live_from_start option. By default that second extraction is tried, and its result is remembered for
+                        the video so it isn't repeated on every URL refresh. (default: True)
   --disable-graceful-shutdown
                         Disable graceful shutdown for downloader. Useful for testing when you don't want merging to be triggered on a keyboard interrupt. (default: False)
   --no-merge            Don't merge video using ffmpeg (default: True)
@@ -325,6 +336,9 @@ options:
                         (EXPERIMENTAL). (type: parse_time_to_seconds)
   --end-time END_TIME   End time of the recording in hh:mm:ss format (based on stream duration). A negative value (e.g. -09:00) is relative to the live edge when recording starts (EXPERIMENTAL). (type:
                         parse_time_to_seconds)
+  --capture-duration CAPTURE_DURATION
+                        Stop recording this long (hh:mm:ss) after the live edge at the time recording starts, e.g. 2:00:00 records until 2 hours from now. Combine with --start-time=-0 to record only
+                        from now. Can't be used with --end-time. (type: parse_time_to_seconds)
   --url-refresh-interval URL_REFRESH_INTERVAL
                         Fixed interval in seconds to refresh stream URLs with yt-dlp. By default URLs are refreshed shortly before they expire (~30 minutes before expiry), which minimises yt-dlp requests.
                         (type: int)
