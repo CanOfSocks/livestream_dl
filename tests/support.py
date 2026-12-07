@@ -73,6 +73,17 @@ class MockStream:
         self.oldest_available = 0
         # False leaves the X-Head-* headers out of every response (e.g. a proxy stripping them)
         self.report_head = True
+        # After a restart: the stream behind each further manifest number (this one serves the rest)
+        self.restarts: dict[str, "MockStream"] = {}
+        # URLs (identified by their expire time) answered with 403
+        self.refused: set[int] = set()
+
+    def for_query(self, qs: dict) -> "MockStream":
+        return self.restarts.get(qs.get("id", "").rpartition(".")[2], self)
+
+    def refuses(self, qs: dict) -> bool:
+        expire = int(qs.get("expire") or 0)
+        return self.private or expire in self.refused or bool(expire and expire < time.time())
 
     def response_headers(self, headers: dict) -> dict:
         return headers if self.report_head else {k: v for k, v in headers.items() if not k.startswith("X-Head")}
@@ -98,6 +109,7 @@ class _Handler(BaseHTTPRequestHandler):
         stream = self.server.stream
         parsed = urlparse(self.path)
         qs = {k: v[0] for k, v in parse_qs(parsed.query).items()}
+        stream = stream.for_query(qs)
         with stream.lock:
             stream.head_requests += 1
         head = stream.head()
@@ -109,8 +121,7 @@ class _Handler(BaseHTTPRequestHandler):
         headers = stream.response_headers(headers)
         if not stream.head_supported:
             return self._send(405, b"", {})
-        expire = qs.get("expire")
-        if stream.private or (expire and int(expire) < time.time()):
+        if stream.refuses(qs):
             return self._send(403, b"", headers)
         return self._send(200, b"", headers)
 
@@ -118,6 +129,7 @@ class _Handler(BaseHTTPRequestHandler):
         stream = self.server.stream
         parsed = urlparse(self.path)
         qs = {k: v[0] for k, v in parse_qs(parsed.query).items()}
+        stream = stream.for_query(qs)
         itag = int(qs.get("itag", 0))
         sq = int(qs["sq"]) if "sq" in qs else None
         with stream.lock:
@@ -129,8 +141,7 @@ class _Handler(BaseHTTPRequestHandler):
             "Content-Type": "audio/mp4" if itag == AUDIO_ITAG else "video/mp4",
         }
         headers = stream.response_headers(headers)
-        expire = qs.get("expire")
-        if stream.private or (expire and int(expire) < time.time()):
+        if stream.refuses(qs):
             return self._send(403, b"", headers)
         if sq is None:
             stream.header_only_requests += 1

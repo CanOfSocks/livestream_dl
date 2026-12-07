@@ -740,6 +740,21 @@ class DvrWindowTests(ScenarioBase):
             self.assertEqual(len(self.stream.requests), requests)
 
 
+class DirectStartTimeTests(ScenarioBase):
+    total_segments = 400
+    initial_head = 399
+    nominal_duration = 2.0
+
+    def test_start_time_after_the_oldest_available_segment(self):
+        # The DVR limit moves the start first, the requested start time then moves it further
+        self.stream.oldest_available = 100
+        self.info["live_status"] = "post_live"
+        coordinator = self.coordinator()
+        file, _ = run_with_timeout(self, lambda: coordinator.download_stream_direct(
+            self.info, stream_url_for(self.info, VIDEO_ITAG), self.options(start_time=600, dvr_window=600 / 3600)))
+        self.assertEqual(self.read(str(file)), expected_ts(self.segments(VIDEO_ITAG, range(300, 400))))
+
+
 class TimeWindowTests(ScenarioBase):
     total_segments = 40
     initial_head = 30
@@ -865,6 +880,326 @@ class RecoveryTests(ScenarioBase):
         self.assertTrue(any("moving the remaining segments to stream recovery" in line for line in logs.output))
         # The failed refreshes are logged without a traceback
         self.assertFalse(any("Traceback" in line for line in logs.output))
+
+
+class RetainedUrlTests(ScenarioBase):
+    """URLs replaced by a refresh are kept until they expire and used when the newest stops working."""
+
+    def setUp(self):
+        super().setUp()
+        self.old_expire, self.new_expire = int(time.time()) + 7200, int(time.time()) + 9000
+        self.info = make_info_dict(self.server, expire=self.old_expire)
+
+    def refreshed_stream(self, **options) -> download_Live.DownloadStream:
+        stream = download_Live.DownloadStream(self.info, stream_url=stream_url_for(self.info, VIDEO_ITAG), options=self.options(**options))
+        self.addCleanup(stream.close)
+        fresh = make_info_dict(self.server, expire=self.new_expire)
+        stream._process_refresh_result((fresh, "is_live"), None, follow_manifest=False)
+        self.assertEqual(stream.stream_url.expire, self.new_expire)
+        return stream
+
+    def test_replaced_url_is_kept_until_it_expires(self):
+        stream = self.refreshed_stream()
+        stream.next_refresh_at = time.time() + 3600
+        stream.refresh_Check(wait=False)
+        self.assertEqual([url.expire for url in stream.stream_urls], [self.old_expire, self.new_expire])
+        with mock.patch.object(download_Live.time, "time", return_value=self.old_expire + 1.0):
+            stream.next_refresh_at = self.old_expire + 3600
+            stream.refresh_Check(wait=False)
+        self.assertEqual([url.expire for url in stream.stream_urls], [self.new_expire])
+
+    def test_falls_back_when_private_and_newest_url_refused(self):
+        stream = self.refreshed_stream()
+        self.stream.refused.add(self.new_expire)
+        stream.is_403 = True
+        stream._fetch_refreshed_info = mock.Mock(side_effect=getUrls.VideoInaccessibleError("Video is private"))
+        stream.refresh_url(wait=True)
+        self.assertTrue(stream.is_private)
+        self.assertEqual(stream.stream_url.expire, self.old_expire)
+        # The refused URL may work again: stream recovery still gets both
+        self.assertEqual(len(stream.stream_urls), 2)
+
+    def test_no_fallback_when_every_url_is_refused(self):
+        stream = self.refreshed_stream()
+        self.stream.refused.update((self.new_expire, self.old_expire))
+        stream.is_403 = True
+        self.assertFalse(stream._use_retained_url())
+        self.assertEqual(stream.stream_url.expire, self.new_expire)
+
+    def test_working_refreshed_url_is_preferred(self):
+        stream = self.refreshed_stream()
+        self.stream.refused.add(self.new_expire)
+        stream.is_403 = True
+        newest = make_info_dict(self.server, expire=self.new_expire + 600)
+        stream._fetch_refreshed_info = mock.Mock(return_value=(newest, "is_live"))
+        stream.refresh_url(wait=True)
+        self.assertEqual(stream.stream_url.expire, self.new_expire + 600)
+
+    def test_longer_valid_url_used_instead_of_finishing(self):
+        self.old_expire, self.new_expire = int(time.time()) + 7200, int(time.time()) + 60
+        self.info = make_info_dict(self.server, expire=self.old_expire)
+        stream = self.refreshed_stream()
+        stream._queue, stream._queued, stream._exhausted, stream.future_to_seg = [], set(), set(), {}
+        stream.segment_retries = {}
+        stream.failed_url_refreshes = 1
+        self.assertTrue(stream._url_expiring())
+        self.assertIs(stream._on_url_expiring(), download_Live.LoopAction.CONTINUE)
+        self.assertEqual(stream.stream_url.expire, self.old_expire)
+
+    def test_private_stream_completed_with_the_earlier_url(self):
+        # The refresh gives a URL that is refused soon after, then the video turns private
+        results = [(make_info_dict(self.server, expire=self.new_expire), "is_live")]
+
+        def extraction():
+            if results:
+                self.stream.refused.add(self.new_expire)
+                return results.pop()
+            raise getUrls.VideoInaccessibleError("Video is private")
+        self.extraction_behaviour = extraction
+        coordinator = self.coordinator()
+        url = stream_url_for(self.info, VIDEO_ITAG)
+        # Accept the new URL without its check, as if it only started failing afterwards
+        with mock.patch.object(download_Live.DownloadStream, "_refreshed_url_usable", return_value=True), \
+                mock.patch.object(download_Live, "next_refresh_time", side_effect=lambda now, *a, **k: now + 0.3):
+            file, _ = run_with_timeout(self, lambda: coordinator.download_stream(self.info, url, self.options(segment_retry_time=0.1), manifest=url.manifest))
+        self.assertEqual(self.read(str(file)), expected_ts(self.segments(VIDEO_ITAG, range(self.total_segments))))
+
+    def test_never_returns_to_an_abandoned_url(self):
+        # Both URLs pass the header probe although segments fail: each is left at most once
+        stream = self.refreshed_stream()
+        self.assertTrue(stream._use_retained_url())
+        self.assertFalse(stream._use_retained_url())
+
+    def test_brief_403_does_not_leave_a_working_url(self):
+        # One segment got a 403 and the refresh failed: the newest URL still works and lasts longest
+        self.old_expire = int(time.time()) + 99
+        self.info = make_info_dict(self.server, expire=self.old_expire)
+        stream = self.refreshed_stream()
+        stream.is_403 = True
+        stream._fetch_refreshed_info = mock.Mock(side_effect=getUrls.RateLimitException("bot check"))
+        stream.refresh_url(wait=True)
+        self.assertEqual(stream.stream_url.expire, self.new_expire)
+        self.assertFalse(stream.is_403)
+
+    def test_url_whose_segments_are_refused_is_left(self):
+        stream = self.refreshed_stream()
+        # The header probe succeeds, the newest segment doesn't
+        stream.latest_sequence = 3
+        self.stream.fail(VIDEO_ITAG, 3, 403)
+        stream.is_403 = True
+        stream._fetch_refreshed_info = mock.Mock(side_effect=getUrls.RateLimitException("bot check"))
+        stream.refresh_url(wait=True)
+        self.assertEqual(stream.stream_url.expire, self.old_expire)
+
+    def test_returns_to_a_refused_url_before_the_last_one_expires(self):
+        self.old_expire = int(time.time()) + 99
+        self.info = make_info_dict(self.server, expire=self.old_expire)
+        stream = self.refreshed_stream()
+        self.stream.refused.add(self.new_expire)
+        self.assertTrue(stream._leave_refused_url())
+        self.assertEqual(stream.stream_url.expire, self.old_expire)
+        self.stream.refused.clear()
+        stream._queue, stream._queued, stream._exhausted, stream.future_to_seg = [], set(), set(), {}
+        stream.segment_retries = {}
+        stream.failed_url_refreshes = 1
+        self.assertIs(stream._on_url_expiring(), download_Live.LoopAction.CONTINUE)
+        self.assertEqual(stream.stream_url.expire, self.new_expire)
+
+    def test_longest_valid_url_is_tried_first(self):
+        stream = self.refreshed_stream()
+        for left in (300, 8000, 600):
+            stream.stream_urls.append(stream_url_for(make_info_dict(self.server, expire=int(time.time()) + left), VIDEO_ITAG))
+        self.stream.refused.add(self.new_expire)
+        self.assertTrue(stream._leave_refused_url())
+        self.assertGreater(stream.stream_url.expire, time.time() + 7900)
+
+    def test_private_video_is_checked_again(self):
+        stream = self.refreshed_stream()
+        stream.is_403 = True
+        self.stream.private = True
+        stream._fetch_refreshed_info = mock.Mock(side_effect=getUrls.VideoInaccessibleError("Video is private"))
+        stream.refresh_url(wait=True)
+        self.assertTrue(stream.is_private)
+        # Not again before PRIVATE_RECHECK_INTERVAL, whatever the 403s say
+        stream.url_checked = 0
+        self.assertIsNone(stream.refresh_Check(wait=True))
+        self.assertLessEqual(stream.next_refresh_at, time.time() + download_Live.PRIVATE_RECHECK_INTERVAL)
+        self.stream.private = False
+        newest = make_info_dict(self.server, expire=self.new_expire + 600)
+        stream._fetch_refreshed_info = mock.Mock(return_value=(newest, "is_live"))
+        stream.next_refresh_at = 0
+        self.assertIs(stream.refresh_Check(wait=True), download_Live.RefreshOutcome.STILL_LIVE)
+        self.assertFalse(stream.is_private)
+        self.assertEqual(stream.stream_url.expire, self.new_expire + 600)
+
+    def test_private_stream_is_recorded_while_its_url_works(self):
+        # Confirmed private, but the URL is never refused: the whole stream is still recorded
+        def extraction():
+            raise getUrls.VideoInaccessibleError("Video is private")
+        self.extraction_behaviour = extraction
+        coordinator = self.coordinator()
+        url = stream_url_for(self.info, VIDEO_ITAG)
+        with mock.patch.object(download_Live, "PRIVATE_CONFIRM_DELAY", 0.1),                 mock.patch.object(download_Live, "next_refresh_time", side_effect=lambda now, *a, **k: now + 0.2):
+            file, _ = run_with_timeout(self, lambda: coordinator.download_stream(self.info, url, self.options(segment_retry_time=0.1), manifest=url.manifest))
+        self.assertEqual(self.read(str(file)), expected_ts(self.segments(VIDEO_ITAG, range(self.total_segments))))
+
+    def test_in_memory_database_is_never_handed_over(self):
+        stream = self.refreshed_stream(database_in_memory=True)
+        self.assertFalse(stream._can_hand_over_to_recovery())
+
+
+class NewManifestTests(ScenarioBase):
+    """A restarted stream: both manifests must be downloaded completely, into separate files."""
+    total_segments = 30
+    initial_head = 25
+    new_total = 8
+
+    def setUp(self):
+        super().setUp()
+        self.restart = MockStream(total_segments=self.new_total, initial_head=2, segment_duration=0.15, nominal_duration=0.25,
+                                  segment_provider=lambda itag, sq: fake_segment(itag, 1000 + sq))
+        self.stream.restarts["2"] = self.restart
+        self.url = stream_url_for(self.info, VIDEO_ITAG)
+        self.status = None
+        self.extraction_behaviour = self.restarted_extraction
+
+    def restarted_extraction(self):
+        status = self.status or ("post_live" if self.restart.ended() else "is_live")
+        self.stream.manifest = 2
+        return make_info_dict(self.server, live_status=status), status
+
+    def download(self, mode: str = "download_stream", **options):
+        coordinator = self.coordinator()
+        runner = getattr(coordinator, mode)
+        # Refresh straight away, so the new manifest is found while the first one is still downloading
+        with mock.patch.object(download_Live, "next_refresh_time", side_effect=lambda now, *a, **k: now):
+            run_with_timeout(self, lambda: runner(self.info, self.url, self.options(**options), manifest=self.url.manifest))
+        return coordinator.file_names["streams"]
+
+    def assert_complete(self, streams, missing=()):
+        self.assertEqual(set(streams), {"1", "2"})
+        old = [n for n in range(self.total_segments) if n not in missing]
+        self.assertEqual(self.read(str(streams["1"]["video"])), expected_ts(self.segments(VIDEO_ITAG, old)))
+        self.assertEqual(self.read(str(streams["2"]["video"])),
+                         expected_ts(self.segments(VIDEO_ITAG, range(1000, 1000 + self.new_total))))
+
+    def test_previous_manifest_is_finished(self):
+        self.assert_complete(self.download())
+
+    def test_previous_manifest_is_finished_direct_mode(self):
+        self.assert_complete(self.download("download_stream_direct"))
+
+    def test_exhausted_segments_get_a_last_attempt(self):
+        # More failures than the live loop's retries: (2 + 1) requests x 3 submissions
+        self.stream.fail(VIDEO_ITAG, 4, 503, times=9)
+        self.assert_complete(self.download(segment_retry_time=0.1))
+
+    def test_exhausted_segments_get_a_last_attempt_in_memory(self):
+        self.stream.fail(VIDEO_ITAG, 4, 503, times=9)
+        self.assert_complete(self.download(database_in_memory=True))
+
+    def test_permanently_missing_segment_does_not_hang(self):
+        self.stream.fail(VIDEO_ITAG, 4, 404, times=10000)
+        self.assert_complete(self.download(segment_retry_time=0.1), missing={4})
+
+    def test_restart_found_only_after_the_stream_ended(self):
+        # Segments of the new manifest must not be mixed into the first one's file
+        self.status = "post_live"
+        self.assert_complete(self.download())
+
+    def superseded_stream(self) -> download_Live.DownloadStream:
+        """An idle download of the previous manifest that has everything reported so far."""
+        self.stream.initial_head = self.total_segments - 1
+        stream = download_Live.DownloadStream(self.info, stream_url=self.url, options=self.options())
+        self.addCleanup(stream.close)
+        stream.future_to_seg, stream.submitted_segments = {}, set()
+        stream._on_start()
+        stream._queue, stream._queued = [], set()
+        stream.manifest_superseded = True
+        return stream
+
+    def test_unanswered_probes_do_not_finish_the_previous_manifest(self):
+        stream = self.superseded_stream()
+        with mock.patch.object(stream, "_probe_headers", side_effect=download_Live.httpx.ConnectError("offline")):
+            for _ in range(5):
+                self.assertIs(stream._on_idle(), download_Live.LoopAction.CONTINUE)
+            # Not forever, though
+            stream.wait = download_Live.SUPERSEDED_MAX_WAITS
+            self.assertIs(stream._on_idle(), download_Live.LoopAction.BREAK)
+        stream = self.superseded_stream()
+        actions = [stream._on_idle() for _ in range(3)]
+        self.assertEqual(actions, [download_Live.LoopAction.CONTINUE] * 2 + [download_Live.LoopAction.BREAK])
+
+    def test_refused_previous_manifest_uses_an_earlier_url(self):
+        stream = self.superseded_stream()
+        earlier = int(time.time()) + 5000
+        stream.stream_urls.append(stream_url_for(make_info_dict(self.server, expire=earlier), VIDEO_ITAG))
+        self.stream.refused.add(stream.stream_url.expire)
+        self.assertIs(stream._on_idle(), download_Live.LoopAction.CONTINUE)
+        self.assertEqual(stream.stream_url.expire, earlier)
+        # Every URL refused: finished after as many probes as usual
+        self.stream.refused.add(earlier)
+        actions = [stream._on_idle() for _ in range(3)]
+        self.assertEqual(actions, [download_Live.LoopAction.CONTINUE] * 2 + [download_Live.LoopAction.BREAK])
+
+    def test_relative_start_does_not_cut_the_new_manifest(self):
+        streams = self.download(start_time=-0.0)
+        self.assertEqual(self.read(str(streams["2"]["video"])),
+                         expected_ts(self.segments(VIDEO_ITAG, range(1000, 1000 + self.new_total))))
+
+    def test_rest_of_the_window_is_recorded_from_the_new_manifest(self):
+        # The first manifest was replaced at 10s, so 3.5s of the 13.5s are left: segments 0-4 of 1s
+        # (the end is rounded up and inclusive, as for any window)
+        self.stream.total_segments = 41
+        self.stream.initial_head = 40
+        self.restart.nominal_duration = 1.0
+        streams = self.download(end_time=13.5)
+        self.assertEqual(self.read(str(streams["1"]["video"])), expected_ts(self.segments(VIDEO_ITAG, range(41))))
+        self.assertEqual(self.read(str(streams["2"]["video"])),
+                         expected_ts(self.segments(VIDEO_ITAG, range(1000, 1005))))
+
+    def test_new_manifest_after_the_window_is_not_downloaded(self):
+        stream = self.superseded_stream()
+        stream.manifest_superseded = False
+        stream._window_seconds, stream._last_head_time = (0.0, 5.0), 6.0
+        with mock.patch.object(stream, "_follow_new_manifest") as follow:
+            self.assertTrue(stream.detect_manifest_change(self.restarted_extraction()[0]))
+        follow.assert_not_called()
+        self.assertEqual(stream.outcome(), "window")
+
+    def test_manifests_have_their_own_stats(self):
+        coordinator = self.coordinator()
+        self.stream.fail(VIDEO_ITAG, 4, 404, times=10000)
+        with mock.patch.object(download_Live, "next_refresh_time", side_effect=lambda now, *a, **k: now):
+            run_with_timeout(self, lambda: coordinator.download_stream(self.info, self.url, self.options(segment_retry_time=0.1),
+                                                                       manifest=self.url.manifest))
+        self.assertEqual(coordinator.stats["video"]["segments_written"], self.new_total)
+        self.assertEqual(coordinator.stats["video"]["missing_segments"], 0)
+        self.assertEqual([s["video"]["segments_written"] for s in coordinator.previous_stats], [self.total_segments - 1])
+        self.assertEqual(coordinator.outcome(), "ended")
+
+    def test_kept_databases_do_not_replace_each_other(self):
+        coordinator = self.coordinator()
+        with mock.patch.object(download_Live, "next_refresh_time", side_effect=lambda now, *a, **k: now):
+            run_with_timeout(self, lambda: coordinator.download_stream(self.info, self.url, self.options(keep_database_file=True),
+                                                                       manifest=self.url.manifest))
+        final = os.path.join(self.tmp, "final")
+        coordinator.move_to_final({}, os.path.join(final, "out"), coordinator.file_names)
+        self.assertEqual({name for name in os.listdir(final) if name.endswith(".temp")},
+                         {f"out.{VIDEO_ITAG}.temp", f"out.2.{VIDEO_ITAG}.temp"})
+
+    def test_expiring_url_of_previous_manifest_finishes_instead_of_failing(self):
+        stream = download_Live.DownloadStream(make_info_dict(self.server, expire=int(time.time()) + 60),
+                                              stream_url=self.url, options=self.options())
+        self.addCleanup(stream.close)
+        stream.manifest_superseded = True
+        stream.following_manifest_thread = mock.Mock()
+        stream.stream_url.expire = int(time.time()) - 1
+        stream.stream_urls = []
+        self.assertIs(stream.refresh_url(wait=True), download_Live.RefreshOutcome.STILL_LIVE)
+        stream._queue, stream._exhausted, stream.future_to_seg = [], set(), {}
+        self.assertTrue(stream._url_expiring())
+        self.assertIs(stream._on_url_expiring(), download_Live.LoopAction.BREAK)
 
 
 class UrlExpiryTests(ScenarioBase):

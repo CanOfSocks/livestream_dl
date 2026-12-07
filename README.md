@@ -8,10 +8,11 @@ This tool focuses on using `yt-dlp` for stream information extraction, ensuring 
 ## Key Features
 
 * **Robust Downloading:** Uses `yt-dlp` for extraction, minimizing breakage from YouTube updates.
-* **Stream Recovery:** capable of recovering streams that go private during recording (requires specific configuration). If URL refreshes keep failing (rate limiting or YouTube's "confirm you're not a bot" check), any backlog of segments is handed to stream recovery 10 minutes before the stream URL expires, then recording continues in case a refresh succeeds. If none has 2 minutes before expiry, the download finishes and is merged instead of failing at expiry.
+* **Stream Recovery:** capable of recovering streams that go private during recording (requires specific configuration). If URL refreshes keep failing (rate limiting or YouTube's "confirm you're not a bot" check), any backlog of segments is handed to stream recovery 10 minutes before the stream URL expires, then recording continues in case a refresh succeeds. If none has 2 minutes before expiry, the download finishes and is merged instead of failing at expiry. Stream URLs replaced by a refresh are kept in memory until they expire: if the newest one is refused, the download falls back to an earlier one that still works, and stream recovery uses all of them.
+* **Restarted Streams:** if a stream restarts with a new manifest, the new one is downloaded at the same time into its own files, while all available segments of the previous one are still downloaded. Any that ran out of retries get a last attempt. What is left of a time window (`--start-time`, `--end-time`, `--capture-duration`) continues in the new manifest.
 * **Dual Write Modes:** Supports both direct `.ts` file writing (low disk IO) and SQLite-backed downloading (safer for unstable connections).
 * **Live Chat:** Integrated support for downloading live chat with `yt-dlp` and bundling it into a ZIP file. An interrupted chat download is resumed instead of starting over.
-* **Channel Monitoring:** Automated monitoring of channels for upcoming or live streams.
+* **Channel Monitoring:** Automated monitoring of channels for upcoming or live streams. A stream that was downloaded until it ended isn't downloaded again while YouTube processes it (remembered until the monitor is restarted).
 * **Protocol Fallbacks:** Optional support for DASH and HLS (m3u8) protocols to avoid modifying `yt-dlp` source code.
 
 ---
