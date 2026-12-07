@@ -50,7 +50,6 @@ import itertools
 import json
 import logging
 import math
-import mimetypes
 import os
 import random
 import re
@@ -446,11 +445,28 @@ def base_output_path(options: dict, info_dict: dict) -> str:
     return os.path.join(folder, filename) if folder else filename
 
 
-def _guess_mime_type(path) -> tuple[Optional[str], Optional[str]]:
-    """(mime type, encoding) from a file's extension."""
-    # mimetypes.guess_file_type was added in Python 3.13; guess_type is deprecated for paths there
-    guess = getattr(mimetypes, 'guess_file_type', mimetypes.guess_type)
-    return guess(path)
+# Image types a thumbnail can be embedded as as-is, with the extension each is saved with
+EMBEDDABLE_IMAGE_TYPES = {'image/jpeg': ('.jpg', '.jpeg'), 'image/png': ('.png',)}
+
+
+def _sniff_image_type(path) -> Optional[str]:
+    """
+    MIME type of an image from its first bytes (JPEG, PNG or WebP), None if unknown or unreadable.
+    The extension can't be trusted: YouTube may send WebP data for a .jpg URL, and yt-dlp names the
+    file after the URL.
+    """
+    try:
+        with open(path, 'rb') as f:
+            head = f.read(12)
+    except OSError:
+        return None
+    if head.startswith(b'\xff\xd8\xff'):
+        return 'image/jpeg'
+    if head.startswith(b'\x89PNG\r\n\x1a\n'):
+        return 'image/png'
+    if head[:4] == b'RIFF' and head[8:12] == b'WEBP':
+        return 'image/webp'
+    return None
 
 
 def _remove_file(path: Optional[str], logger: Optional[LoggerLike] = None) -> None:
@@ -4567,24 +4583,46 @@ class LiveStreamDownloader:
 
     # --- Muxing ---
 
-    def _ensure_png_or_jpeg_thumbnail(self, file_names: dict, ffmpeg_location: Optional[str] = None) -> None:
-        """Convert the thumbnail to PNG with ffmpeg unless it already is JPEG or PNG (e.g. WebP)."""
-        mime_type, _ = _guess_mime_type(file_names.get('thumbnail'))
-        if str(mime_type) in ("image/jpeg", "image/png"):
-            return
-        self.logger.info(f"{file_names.get('thumbnail').name} is not a JPG or PNG file, converting to png")
-        png_thumbnail = file_names.get('thumbnail').with_suffix(".png")
-        thumbnail_conversion = [ffmpeg_tool('ffmpeg', ffmpeg_location) or 'ffmpeg', '-y', '-hide_banner', '-nostdin', '-loglevel', 'error', '-stats',
-                                "-i", str(file_names.get('thumbnail').absolute()), "-c", "png", "-compression_level", "9",
-                                "-pred", "mixed", str(png_thumbnail.absolute())]
+    def _ensure_png_or_jpeg_thumbnail(self, file_names: dict, ffmpeg_location: Optional[str] = None) -> Optional[str]:
+        """
+        Make the thumbnail a JPEG or PNG file whose extension matches its contents, which are read
+        from the file (see _sniff_image_type): anything else (e.g. WebP) is converted to PNG with
+        ffmpeg. Returns the thumbnail's MIME type, or None if it couldn't be made embeddable.
+        """
+        thumbnail: FileInfo = file_names['thumbnail']
+        mime_type = _sniff_image_type(thumbnail)
+        if mime_type in EMBEDDABLE_IMAGE_TYPES:
+            extensions = EMBEDDABLE_IMAGE_TYPES[mime_type]
+            if thumbnail.suffix.lower() not in extensions:
+                # e.g. PNG data in a .jpg file: the extension names the cover in .mkv files
+                fixed = thumbnail.with_suffix(extensions[0])
+                self.logger.info(f"{thumbnail.name} is a {mime_type} file, renaming it to {fixed.name}")
+                try:
+                    os.replace(thumbnail, fixed)
+                    file_names['thumbnail'] = FileInfo(fixed, file_type='thumbnail')
+                except OSError as e:
+                    self.logger.warning(f"Unable to rename {thumbnail.name}: {e}")
+            return mime_type
+
+        self.logger.info(f"{thumbnail.name} is not a JPG or PNG file ({mime_type or 'unknown type'}), converting to png")
+        png_thumbnail = thumbnail.with_suffix(".png")
+        # The input may itself be named .png: convert to a separate file, then put it in place
+        converted = png_thumbnail.with_name(f"{png_thumbnail.stem}.converted.png")
+        thumbnail_conversion = [ffmpeg_tool('ffmpeg', ffmpeg_location) or 'ffmpeg', '-y', '-hide_banner', '-nostdin', '-loglevel', 'error',
+                                "-i", str(thumbnail.absolute()), "-frames:v", "1", "-c", "png", "-compression_level", "9",
+                                "-pred", "mixed", str(converted.absolute())]
         try:
-            subprocess.run(thumbnail_conversion, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, encoding='utf-8', check=True)
+            subprocess.run(thumbnail_conversion, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, encoding='utf-8',
+                           check=True, stdin=subprocess.DEVNULL)
             self.logger.debug("Replacing thumbnail with .png version")
-            file_names.pop('thumbnail').unlink(missing_ok=True)
+            thumbnail.unlink(missing_ok=True)
+            os.replace(converted, png_thumbnail)
             file_names['thumbnail'] = FileInfo(png_thumbnail, file_type='thumbnail')
-        except subprocess.CalledProcessError as e:
-            self.logger.error(e.stderr)
-            self.logger.critical(e)
+            return 'image/png'
+        except (subprocess.CalledProcessError, OSError) as e:
+            self.logger.error(f"Unable to convert the thumbnail {thumbnail.name} to png: {getattr(e, 'stderr', None) or e}")
+            converted.unlink(missing_ok=True)
+            return None
 
     @staticmethod
     def _with_ext(path: str, ext: str) -> str:
@@ -4735,14 +4773,18 @@ class LiveStreamDownloader:
         if not file_names['thumbnail'].exists():
             self.logger.error(f"Thumbnail file: {file_names['thumbnail'].absolute()} is missing, continuing without embedding")
             return
-        # May replace file_names['thumbnail'] with a converted .png
-        self._ensure_png_or_jpeg_thumbnail(file_names, ffmpeg_location)
+        # May replace file_names['thumbnail'] with a renamed or converted file
+        mime_type = self._ensure_png_or_jpeg_thumbnail(file_names, ffmpeg_location)
+        if mime_type is None:
+            # Embedding an image the container can't hold would fail the whole merge (.mp4) or
+            # give a cover players can't show (.mkv)
+            self.logger.error("The thumbnail isn't a JPG or PNG image, continuing without embedding it")
+            return
         thumbnail: FileInfo = file_names['thumbnail']
         if ext.lower() == ".mkv":
-            mime_type, _ = _guess_mime_type(thumbnail)
             mux.args.extend(['-attach', str(thumbnail.absolute()),
-                             f"-metadata:s:t:{mux.attachments}", f"filename=cover{thumbnail.suffix}",
-                             f"-metadata:s:t:{mux.attachments}", f"mimetype={mime_type or 'application/octet-stream'}"])
+                             f"-metadata:s:t:{mux.attachments}", f"filename=cover{thumbnail.suffix.lower()}",
+                             f"-metadata:s:t:{mux.attachments}", f"mimetype={mime_type}"])
             mux.attachments += 1
         else:
             input_index = len(mux.inputs)

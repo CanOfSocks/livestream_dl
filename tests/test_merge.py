@@ -165,6 +165,69 @@ class FullPipelineTest(unittest.TestCase):
         probe = subprocess.run([FFPROBE, "-v", "error", "-show_format", "-of", "json", str(merged)], capture_output=True, text=True, check=True)
         self.assertEqual(json.loads(probe.stdout)["format"]["tags"].get("genre"), "Merged")
 
+    def _thumbnail(self, name: str, encoder_format: str) -> download_Live.FileInfo:
+        """An image in the given ffmpeg format (mjpeg, png, webp) saved under name, whatever its extension."""
+        path = os.path.join(self.tmp, "temp", name)
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        subprocess.run([FFMPEG, "-y", "-loglevel", "error", "-f", "lavfi", "-i", "color=red:size=64x36", "-frames:v", "1",
+                        "-c:v", {"mjpeg": "mjpeg", "png": "png", "webp": "libwebp"}.get(encoder_format, encoder_format),
+                        "-f", {"mjpeg": "mjpeg", "png": "image2", "webp": "webp"}[encoder_format], "-update", "1", path], check=True)
+        return download_Live.FileInfo(path, file_type="thumbnail")
+
+    def _merge_with_thumbnail(self, thumbnail: download_Live.FileInfo, ext: str) -> tuple[download_Live.LiveStreamDownloader, list]:
+        """Merge one manifest into ext with the thumbnail embedded; returns the coordinator and the merged file's streams."""
+        coordinator = download_Live.LiveStreamDownloader(logger=LOGGER)
+        self._ts_files(coordinator, "1")
+        coordinator.file_names["thumbnail"] = thumbnail
+        coordinator.create_mp4(coordinator.file_names, {"id": VIDEO_ID}, self._mux_options(ext=ext, embed_thumbnail=True))
+        merged = coordinator.file_names["streams"]["1"]["merged"]
+        probe = subprocess.run([FFPROBE, "-v", "error", "-show_streams", "-of", "json", str(merged)],
+                               capture_output=True, text=True, check=True)
+        return coordinator, json.loads(probe.stdout)["streams"]
+
+    @staticmethod
+    def _covers(streams: list) -> list:
+        return [s for s in streams if s.get("disposition", {}).get("attached_pic") or s.get("codec_type") == "attachment"]
+
+    def test_webp_thumbnail_with_jpg_extension_is_converted(self):
+        """YouTube can send WebP data for a .jpg URL: it must be converted, not embedded as a JPEG."""
+        for ext in (".mkv", ".mp4"):
+            with self.subTest(ext=ext):
+                coordinator, streams = self._merge_with_thumbnail(self._thumbnail(f"thumb{ext}.jpg", "webp"), ext)
+                thumbnail = coordinator.file_names["thumbnail"]
+                self.assertEqual(thumbnail.suffix, ".png")
+                self.assertEqual(download_Live._sniff_image_type(thumbnail), "image/png")
+                covers = self._covers(streams)
+                self.assertEqual(len(covers), 1)
+                self.assertEqual(covers[0]["codec_name"], "png")
+                if ext == ".mkv":
+                    self.assertEqual(covers[0]["tags"]["mimetype"], "image/png")
+                    self.assertEqual(covers[0]["tags"]["filename"], "cover.png")
+
+    def test_png_thumbnail_with_jpg_extension_is_renamed(self):
+        coordinator, streams = self._merge_with_thumbnail(self._thumbnail("thumb.jpg", "png"), ".mkv")
+        self.assertEqual(coordinator.file_names["thumbnail"].suffix, ".png")
+        cover, = self._covers(streams)
+        self.assertEqual((cover["tags"]["mimetype"], cover["tags"]["filename"]), ("image/png", "cover.png"))
+
+    def test_jpeg_thumbnail_is_embedded_as_is(self):
+        for ext in (".mkv", ".mp4"):
+            with self.subTest(ext=ext):
+                coordinator, streams = self._merge_with_thumbnail(self._thumbnail(f"thumb{ext}.jpg", "mjpeg"), ext)
+                self.assertEqual(coordinator.file_names["thumbnail"].suffix, ".jpg")
+                cover, = self._covers(streams)
+                self.assertEqual(cover["codec_name"], "mjpeg")
+
+    def test_unusable_thumbnail_does_not_stop_the_merge(self):
+        path = os.path.join(self.tmp, "temp", "thumb.jpg")
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        with open(path, "wb") as f:
+            f.write(b"not an image")
+        for ext in (".mkv", ".mp4"):
+            with self.subTest(ext=ext):
+                _, streams = self._merge_with_thumbnail(download_Live.FileInfo(path, file_type="thumbnail"), ext)
+                self.assertEqual(self._covers(streams), [])
+
     def _download_merge_and_move(self) -> dict:
         stream = MockStream(total_segments=self.total, initial_head=self.total - 1, segment_duration=0.15,
                             nominal_duration=0.25, segment_provider=lambda itag, sq: self.media[itag][sq])
