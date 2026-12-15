@@ -195,14 +195,24 @@ class FullPipelineTest(unittest.TestCase):
             with self.subTest(ext=ext):
                 coordinator, streams = self._merge_with_thumbnail(self._thumbnail(f"thumb{ext}.jpg", "webp"), ext)
                 thumbnail = coordinator.file_names["thumbnail"]
-                self.assertEqual(thumbnail.suffix, ".png")
-                self.assertEqual(download_Live._sniff_image_type(thumbnail), "image/png")
+                self.assertEqual(thumbnail.suffix, ".jpg")
+                self.assertEqual(download_Live._sniff_image_type(thumbnail), "image/jpeg")
+                self.assertFalse(os.path.exists(thumbnail.with_name(f"{thumbnail.stem}.converted.jpg")))
                 covers = self._covers(streams)
                 self.assertEqual(len(covers), 1)
-                self.assertEqual(covers[0]["codec_name"], "png")
+                self.assertEqual(covers[0]["codec_name"], "mjpeg")
                 if ext == ".mkv":
-                    self.assertEqual(covers[0]["tags"]["mimetype"], "image/png")
-                    self.assertEqual(covers[0]["tags"]["filename"], "cover.png")
+                    self.assertEqual(covers[0]["tags"]["mimetype"], "image/jpeg")
+                    self.assertEqual(covers[0]["tags"]["filename"], "cover.jpg")
+
+    def test_webp_thumbnail_with_webp_extension_is_converted(self):
+        """A .webp thumbnail must never be attached as cover.webp (players show no cover for it)."""
+        coordinator, streams = self._merge_with_thumbnail(self._thumbnail("thumb.webp", "webp"), ".mkv")
+        thumbnail = coordinator.file_names["thumbnail"]
+        self.assertEqual(thumbnail.suffix, ".jpg")
+        self.assertFalse(os.path.exists(thumbnail.with_suffix(".webp")))
+        cover, = self._covers(streams)
+        self.assertEqual((cover["tags"]["mimetype"], cover["tags"]["filename"]), ("image/jpeg", "cover.jpg"))
 
     def test_png_thumbnail_with_jpg_extension_is_renamed(self):
         coordinator, streams = self._merge_with_thumbnail(self._thumbnail("thumb.jpg", "png"), ".mkv")
