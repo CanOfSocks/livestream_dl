@@ -4586,8 +4586,10 @@ class LiveStreamDownloader:
     def _ensure_png_or_jpeg_thumbnail(self, file_names: dict, ffmpeg_location: Optional[str] = None) -> Optional[str]:
         """
         Make the thumbnail a JPEG or PNG file whose extension matches its contents, which are read
-        from the file (see _sniff_image_type): anything else (e.g. WebP) is converted to PNG with
+        from the file (see _sniff_image_type): anything else (e.g. WebP) is converted to JPEG with
         ffmpeg. Returns the thumbnail's MIME type, or None if it couldn't be made embeddable.
+        JPEG rather than PNG: a cover.jpg attachment is what players and taggers look for first in
+        .mkv files, and YouTube's thumbnails are lossy already (a PNG is ~3x the size, no better).
         """
         thumbnail: FileInfo = file_names['thumbnail']
         mime_type = _sniff_image_type(thumbnail)
@@ -4604,23 +4606,29 @@ class LiveStreamDownloader:
                     self.logger.warning(f"Unable to rename {thumbnail.name}: {e}")
             return mime_type
 
-        self.logger.info(f"{thumbnail.name} is not a JPG or PNG file ({mime_type or 'unknown type'}), converting to png")
-        png_thumbnail = thumbnail.with_suffix(".png")
-        # The input may itself be named .png: convert to a separate file, then put it in place
-        converted = png_thumbnail.with_name(f"{png_thumbnail.stem}.converted.png")
+        self.logger.info(f"{thumbnail.name} is not a JPG or PNG file ({mime_type or 'unknown type'}), converting to jpg")
+        jpg_thumbnail = thumbnail.with_suffix(".jpg")
+        # The input may itself be named .jpg (WebP data from a .jpg URL): convert to a separate
+        # file, then put it in place
+        converted = jpg_thumbnail.with_name(f"{jpg_thumbnail.stem}.converted.jpg")
+        # Best quality the mjpeg encoder has: -q:v 1 needs -qmin 1 (it is clamped to 2 otherwise).
+        # Optimal Huffman tables and trellis quantization make the file smaller at that quality.
         thumbnail_conversion = [ffmpeg_tool('ffmpeg', ffmpeg_location) or 'ffmpeg', '-y', '-hide_banner', '-nostdin', '-loglevel', 'error',
-                                "-i", str(thumbnail.absolute()), "-frames:v", "1", "-c", "png", "-compression_level", "9",
-                                "-pred", "mixed", str(converted.absolute())]
+                                "-i", str(thumbnail.absolute()), "-frames:v", "1", "-c:v", "mjpeg",
+                                "-qmin", "1", "-q:v", "1", "-huffman", "optimal", "-trellis", "1",
+                                "-f", "mjpeg", str(converted.absolute())]
         try:
             subprocess.run(thumbnail_conversion, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, encoding='utf-8',
                            check=True, stdin=subprocess.DEVNULL)
-            self.logger.debug("Replacing thumbnail with .png version")
+            if _sniff_image_type(converted) != 'image/jpeg':
+                raise OSError("ffmpeg didn't write a JPEG file")
+            self.logger.debug("Replacing thumbnail with .jpg version")
             thumbnail.unlink(missing_ok=True)
-            os.replace(converted, png_thumbnail)
-            file_names['thumbnail'] = FileInfo(png_thumbnail, file_type='thumbnail')
-            return 'image/png'
+            os.replace(converted, jpg_thumbnail)
+            file_names['thumbnail'] = FileInfo(jpg_thumbnail, file_type='thumbnail')
+            return 'image/jpeg'
         except (subprocess.CalledProcessError, OSError) as e:
-            self.logger.error(f"Unable to convert the thumbnail {thumbnail.name} to png: {getattr(e, 'stderr', None) or e}")
+            self.logger.error(f"Unable to convert the thumbnail {thumbnail.name} to jpg: {getattr(e, 'stderr', None) or e}")
             converted.unlink(missing_ok=True)
             return None
 
