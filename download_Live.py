@@ -4719,7 +4719,7 @@ class LiveStreamDownloader:
                 self.logger.log(setup_logger.VERBOSE_LEVEL_NUM, f"Merging streams into {merged_file}")
             else:
                 self.logger.log(setup_logger.VERBOSE_LEVEL_NUM, "Writing ffmpeg command instead of merging")
-            input_args = ['-thread_queue_size', '1024', "-seekable", "0"]
+            input_args = ["-seekable", "0"]
             try:
                 merger.run([(path, input_args) for path in mux.inputs],
                            [(str(merged_file.absolute()), mux.args)], merge=do_merge)
