@@ -4719,7 +4719,7 @@ class LiveStreamDownloader:
                 self.logger.log(setup_logger.VERBOSE_LEVEL_NUM, f"Merging streams into {merged_file}")
             else:
                 self.logger.log(setup_logger.VERBOSE_LEVEL_NUM, "Writing ffmpeg command instead of merging")
-            input_args = ['-thread_queue_size', '1024', "-seekable", "0"]
+            input_args = ["-seekable", "0"]
             try:
                 merger.run([(path, input_args) for path in mux.inputs],
                            [(str(merged_file.absolute()), mux.args)], merge=do_merge)
@@ -4778,6 +4778,10 @@ class LiveStreamDownloader:
 
     def _add_thumbnail(self, mux: FFmpegMuxArgs, file_names: dict, ext: str, ffmpeg_location: Optional[str] = None) -> None:
         """Embed the thumbnail: as an attachment for .mkv, otherwise as an attached picture video stream."""
+        if ext.lower() == ".webm":
+            # WebM allows neither attachments nor JPEG / PNG streams: ffmpeg would fail the whole merge
+            self.logger.warning("WebM files can't hold a thumbnail, continuing without embedding it (use --ext .mkv to embed it)")
+            return
         if not file_names['thumbnail'].exists():
             self.logger.error(f"Thumbnail file: {file_names['thumbnail'].absolute()} is missing, continuing without embedding")
             return

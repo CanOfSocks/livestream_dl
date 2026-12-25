@@ -77,6 +77,8 @@ class MockStream:
         self.restarts: dict[str, "MockStream"] = {}
         # URLs (identified by their expire time) answered with 403
         self.refused: set[int] = set()
+        # Image served at /thumbnail.<ext> (404 if None)
+        self.thumbnail: Optional[bytes] = None
 
     def for_query(self, qs: dict) -> "MockStream":
         return self.restarts.get(qs.get("id", "").rpartition(".")[2], self)
@@ -128,6 +130,8 @@ class _Handler(BaseHTTPRequestHandler):
     def do_GET(self):
         stream = self.server.stream
         parsed = urlparse(self.path)
+        if parsed.path.startswith("/thumbnail."):
+            return self._send(200 if stream.thumbnail else 404, stream.thumbnail or b"", {})
         qs = {k: v[0] for k, v in parse_qs(parsed.query).items()}
         stream = stream.for_query(qs)
         itag = int(qs.get("itag", 0))
