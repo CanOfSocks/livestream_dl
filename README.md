@@ -161,7 +161,7 @@ python runner.py --monitor-channel --threads 4 --dash --m3u8 --wait-for-video 60
 | `--no-merge` | `False` | Do not merge video and audio using FFmpeg after download. |
 | `--merge` | `False` | Force merging video using FFmpeg (overrides `--no-merge`). |
 | `--write-thumbnail` | `False` | Save the video thumbnail to a separate file. |
-| `--embed-thumbnail` | `False` | Embed the thumbnail into the final video file (ignored if `--no-merge` is active). |
+| `--embed-thumbnail` | `False` | Embed the thumbnail into the final video file (ignored if `--no-merge` is active or the final file is `.webm`, which can't hold one). |
 | `--write-info-json` | `False` | Write the video metadata to an `info.json` file. |
 | `--write-description` | `False` | Write the video description to a separate text file. |
 | `--keep-temp-files` | `False` | Keep all temporary files (database and TS files) after finishing. |
@@ -274,7 +274,7 @@ options:
   --temp-folder TEMP_FOLDER
                         Path for temporary files. Supports yt-dlp output formatting (type: str)
   --write-thumbnail     Write thumbnail to file (default: False)
-  --embed-thumbnail     Embed thumbnail into final file. Ignored if --no-merge is used (default: False)
+  --embed-thumbnail     Embed thumbnail into final file. Ignored if --no-merge is used or the final file is .webm (default: False)
   --write-info-json     Write info.json to file (default: False)
   --write-description   Write description to file (default: False)
   --keep-temp-files     Keep all temp files i.e. database and/or ts files (default: False)

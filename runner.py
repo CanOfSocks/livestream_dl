@@ -418,7 +418,7 @@ def build_parser() -> argparse.ArgumentParser:
 
     parser.add_argument('--write-thumbnail', action='store_true', help="Write thumbnail to file")
 
-    parser.add_argument('--embed-thumbnail', action='store_true', help="Embed thumbnail into final file. Ignored if --no-merge is used")
+    parser.add_argument('--embed-thumbnail', action='store_true', help="Embed thumbnail into final file. Ignored if --no-merge is used or the final file is .webm")
 
     parser.add_argument('--write-info-json', action='store_true', help="Write info.json to file")
 

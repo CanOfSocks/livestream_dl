@@ -238,9 +238,36 @@ class FullPipelineTest(unittest.TestCase):
                 _, streams = self._merge_with_thumbnail(download_Live.FileInfo(path, file_type="thumbnail"), ext)
                 self.assertEqual(self._covers(streams), [])
 
-    def _download_merge_and_move(self) -> dict:
+    def test_webm_is_merged_without_the_thumbnail(self):
+        """WebM can't hold a cover: embedding one must not fail the merge."""
+        coordinator = download_Live.LiveStreamDownloader(logger=LOGGER)
+        for kind, source, codec, codecs in (
+                ("video", "testsrc=duration=1:size=160x120:rate=10", ["-c:v", "libvpx-vp9"], {"vcodec": "vp9", "acodec": "none"}),
+                ("audio", "sine=duration=1", ["-c:a", "libopus"], {"vcodec": "none", "acodec": "opus"})):
+            path = os.path.join(self.tmp, f"{kind}.webm")
+            subprocess.run([FFMPEG, "-y", "-loglevel", "error", "-f", "lavfi", "-i", source, *codec, path], check=True)
+            coordinator._register_stream_file("1", download_Live.FileInfo(path, file_type=kind, format=kind, **codecs), kind)
+        coordinator.file_names["thumbnail"] = self._thumbnail("thumb.webp", "webp")
+        with self.assertLogs(LOGGER, "WARNING") as logs:
+            coordinator.create_mp4(coordinator.file_names, {"id": VIDEO_ID}, self._mux_options(ext=".webm", embed_thumbnail=True))
+        self.assertIn("WebM files can't hold a thumbnail", "\n".join(logs.output))
+        merged = coordinator.file_names["streams"]["1"]["merged"]
+        probe = subprocess.run([FFPROBE, "-v", "error", "-show_streams", "-of", "json", str(merged)],
+                               capture_output=True, text=True, check=True)
+        self.assertEqual(sorted(s["codec_name"] for s in json.loads(probe.stdout)["streams"]), ["opus", "vp9"])
+
+    def test_embed_thumbnail_downloads_it_without_write_thumbnail(self):
+        with open(self._thumbnail("source.webp", "webp"), "rb") as f:
+            image = f.read()
+        # Also checks that only the merged file is left in the output folder
+        probe = self._download_merge_and_move(thumbnail=image, embed_thumbnail=True)
+        cover, = self._covers(probe["streams"])
+        self.assertEqual(cover["codec_name"], "mjpeg")
+
+    def _download_merge_and_move(self, thumbnail: bytes = None, **extra_options) -> dict:
         stream = MockStream(total_segments=self.total, initial_head=self.total - 1, segment_duration=0.15,
                             nominal_duration=0.25, segment_provider=lambda itag, sq: self.media[itag][sq])
+        stream.thumbnail = thumbnail
         out_dir = os.path.join(self.tmp, "output")
         temp_dir = os.path.join(self.tmp, "temp")
         original = getUrls.get_Video_Info
@@ -248,6 +275,8 @@ class FullPipelineTest(unittest.TestCase):
             getUrls.get_Video_Info = lambda *a, **k: (make_info_dict(server, live_status="post_live"), "post_live")
             try:
                 info = make_info_dict(server)
+                if thumbnail:
+                    info["thumbnails"] = [{"id": "0", "url": f"{server.base}/thumbnail.webp"}]
                 options = {
                     "output": os.path.join(out_dir, "%(id)s"),
                     "temp_folder": temp_dir,
@@ -256,6 +285,7 @@ class FullPipelineTest(unittest.TestCase):
                     "batch_size": 2,
                     "wait_limit": 0,
                     "merge": True,
+                    **extra_options,
                 }
                 coordinator = download_Live.LiveStreamDownloader(logger=LOGGER)
                 coordinator.MIN_REFRESH_INTERVAL = coordinator.minimum_refresh_time = 0.0
@@ -271,7 +301,7 @@ class FullPipelineTest(unittest.TestCase):
         self.assertEqual(leftovers, [], "temporary files must be removed or moved")
         probe = json.loads(subprocess.run([FFPROBE, "-v", "error", "-show_streams", "-show_format", "-of", "json", final],
                                           check=True, capture_output=True, text=True).stdout)
-        kinds = sorted(s["codec_type"] for s in probe["streams"])
+        kinds = sorted(s["codec_type"] for s in probe["streams"] if s not in self._covers(probe["streams"]))
         self.assertEqual(kinds, ["audio", "video"])
         self.assertAlmostEqual(float(probe["format"]["duration"]), 6.0, delta=1.0)
         return probe
